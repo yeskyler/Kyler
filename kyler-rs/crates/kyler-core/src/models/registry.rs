@@ -1,7 +1,7 @@
 //! Atomic model catalog replacement and immutable execution snapshots.
 mod discovery;
 
-use super::snapshot::ModelSnapshot;
+use super::snapshot::{ChatHealth, ModelSnapshot};
 use crate::context::ContextPolicy;
 
 use std::{
@@ -15,6 +15,7 @@ use kyler_config::AppConfig;
 use kyler_protocol::api::models::{ModelCatalog, ModelInfo};
 
 struct Catalog {
+    health: BTreeMap<String, ChatHealth>,
     config: AppConfig,
     discovered: discovery::Cache,
     statuses: Vec<kyler_protocol::api::models::ProviderDiscoveryState>,
@@ -22,6 +23,27 @@ struct Catalog {
     default: String,
     models: BTreeMap<String, Arc<ModelSnapshot>>,
 }
+impl Catalog {
+    // In-flight snapshots may complete after a reload. Only unchanged connections
+    // share their observations with the next catalog generation.
+    fn inherit_health(&mut self, old: &Self) {
+        let previous = old.config.effective_models().providers;
+        for (id, p) in self.config.effective_models().providers {
+            if let Some(last) = old.health.get(&id)
+                && previous
+                    .get(&id)
+                    .is_some_and(|q| p.protocol == q.protocol && discovery::same_connection(&p, q))
+            {
+                self.health.insert(id, last.clone());
+            }
+        }
+        for model in self.models.values_mut() {
+            let snapshot = Arc::make_mut(model);
+            snapshot.health = self.health[&snapshot.info.provider].clone();
+        }
+    }
+}
+
 pub struct ModelRegistry {
     current: RwLock<Catalog>,
     refresh: tokio::sync::Mutex<()>,
@@ -83,6 +105,11 @@ impl ModelRegistry {
                     .to_owned();
             }
         }
+        let health: BTreeMap<_, _> = settings
+            .providers
+            .keys()
+            .map(|id| (id.clone(), ChatHealth::default()))
+            .collect();
         let mut models = BTreeMap::new();
         for (name, profile) in settings.profiles {
             let provider = &settings.providers[&profile.provider];
@@ -124,6 +151,7 @@ impl ModelRegistry {
             models.insert(
                 name.clone(),
                 Arc::new(ModelSnapshot {
+                    health: health[&profile.provider].clone(),
                     adapter,
                     adapter_kind: provider.adapter,
                     protocol_kind: provider.protocol,
@@ -150,6 +178,7 @@ impl ModelRegistry {
             );
         }
         Ok(Catalog {
+            health,
             config: config.clone(),
             discovered,
             statuses,
@@ -189,6 +218,7 @@ impl ModelRegistry {
         for model in candidate.models.values_mut() {
             Arc::make_mut(model).info.revision = candidate.revision;
         }
+        candidate.inherit_health(&current);
         publish()?;
         *current = candidate;
         Ok(Self::describe(&current))
@@ -198,7 +228,19 @@ impl ModelRegistry {
             revision: catalog.revision,
             default_profile: catalog.default.clone(),
             models: catalog.models.values().map(|m| m.info.clone()).collect(),
-            providers: catalog.statuses.clone(),
+            providers: catalog
+                .statuses
+                .iter()
+                .cloned()
+                .map(|mut p| {
+                    if let Some(status) =
+                        catalog.health.get(&p.provider).and_then(ChatHealth::status)
+                    {
+                        p.connection_status = status.into();
+                    }
+                    p
+                })
+                .collect(),
         }
     }
     pub fn catalog(&self) -> ModelCatalog {

@@ -1,14 +1,30 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Menu } from "@base-ui/react/menu";
-import { ArrowLeftIcon, CheckIcon, ChevronDownIcon, PlusIcon } from "lucide-react";
+import { ChevronRight, Plus, Eye, EyeOff, KeyRound, Check, LoaderCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import {
+  Sheet,
+  SheetContent,
+  SheetHeader,
+  SheetTitle,
+  SheetDescription,
+} from "@/components/ui/sheet";
 import { api } from "@/lib/kyler/client";
-import { nextProviderId } from "@/lib/kyler/provider-models";
-import { providerConnection, modelDiscovery } from "@/lib/kyler/provider-status";
-
+import {
+  nextProviderId,
+  validProviderUrl,
+  providerHost,
+  modelIds,
+} from "@/lib/kyler/provider-models";
+import {
+  providerConnection,
+  modelDiscovery,
+  needsAttention,
+  discoveryHint,
+} from "@/lib/kyler/provider-status";
+import { ProviderModelPicker } from "./provider-model-picker";
 type Provider = {
   id: string;
   adapter: string;
@@ -36,482 +52,587 @@ type Draft = {
   available_models: string[];
 };
 
+function mark(name: string) {
+  return (
+    <span
+      aria-hidden
+      className="grid size-9 shrink-0 place-items-center rounded-xl border bg-muted/60 font-semibold"
+    >
+      {name.slice(0, 1).toUpperCase()}
+    </span>
+  );
+}
 export function ProvidersPanel() {
   const [catalog, setCatalog] = useState<Catalog>();
-  const [draft, setDraft] = useState<Draft>();
-  const [editing, setEditing] = useState<string>();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-  const [removing, setRemoving] = useState(false);
-  const [dirty, setDirty] = useState(false);
+  const [error, setError] = useState(false);
   const [reload, setReload] = useState(0);
+  const [editing, setEditing] = useState<Provider | null>();
+  const [filter, setFilter] = useState("Providers");
+  const [query, setQuery] = useState("");
   useEffect(() => {
-    const controller = new AbortController();
-    api<Catalog>("providers", { signal: controller.signal })
-      .then((value) => {
-        if (!controller.signal.aborted) {
-          setCatalog(value);
-          setError("");
-        }
-      })
-      .catch((error: Error) => {
-        if (!controller.signal.aborted) setError(error.message);
-      });
-    return () => controller.abort();
-  }, [reload]);
-  function update(value: Partial<Draft>) {
-    setDirty(true);
-    setDraft((current) => {
-      if (!current) return current;
-      const models = (value.models ?? current.models).map((m) => m.trim()).filter(Boolean);
-      const selected = value.default_model ?? current.default_model;
-      return {
-        ...current,
-        ...value,
-        default_model: models.includes(selected) ? selected : (models[0] ?? ""),
-      };
-    });
-    setNotice("");
-  }
-  async function perform(action: () => Promise<void>) {
-    setBusy(true);
-    setError("");
-    setNotice("");
-    try {
-      await action();
-    } catch (error) {
-      setError((error as Error).message);
-    } finally {
-      setBusy(false);
+    if (editing !== undefined) return;
+    let controller: AbortController | undefined;
+    function sync() {
+      if (document.hidden || controller) return;
+      controller = new AbortController();
+      const { signal } = controller;
+      api<Catalog>("providers", { signal })
+        .then((data) => {
+          if (!signal.aborted) {
+            setCatalog(data);
+            setError(false);
+          }
+        })
+        .catch(() => {
+          if (!signal.aborted) setError(true);
+        })
+        .finally(() => {
+          controller = undefined;
+        });
     }
-  }
-  function changed() {
-    window.dispatchEvent(new Event("kyler:providers-changed"));
-  }
-  const previous = catalog?.providers.find((p) => p.id === editing);
-  const preset = catalog?.presets.find((p) => p.adapter === draft?.adapter);
-  const validConnection =
-    draft &&
-    /^[a-zA-Z0-9_-]{1,128}$/.test(draft.id) &&
-    (editing || !catalog?.providers.some((provider) => provider.id === draft.id)) &&
-    draft.base_url.trim() &&
-    (!preset?.key_required ||
-      draft.key ||
-      (previous?.key_configured &&
-        previous.adapter === draft.adapter &&
-        previous.base_url.replace(/\/$/, "") === draft.base_url.trim().replace(/\/$/, "")));
-  const valid =
-    validConnection &&
-    (!(draft?.make_default || previous?.is_default) || draft?.models.some((model) => model.trim()));
-  const request = draft
-    ? {
-        adapter: draft.adapter,
-        base_url: draft.base_url,
-        key: draft.key || null,
-        models: [...new Set(draft.models.map((m) => m.trim()).filter(Boolean))],
-        make_default: draft.make_default,
-        default_model: draft.default_model || null,
-      }
-    : undefined;
+    sync();
+    window.addEventListener("focus", sync);
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      controller?.abort();
+      window.removeEventListener("focus", sync);
+      document.removeEventListener("visibilitychange", sync);
+    };
+  }, [reload, editing]);
+  const providers = catalog?.providers ?? [];
+  const name = (p: Provider) =>
+    catalog?.presets.find((item) => item.adapter === p.adapter)?.name ?? p.adapter;
+  const stats = {
+    Providers: providers.length,
+    "Enabled models": providers.reduce((n, p) => n + p.models.length, 0),
+    "Needs attention": providers.filter(needsAttention).length,
+  };
+  const rows = providers
+    .filter(
+      (p) =>
+        (filter === "Providers" ||
+          (filter === "Enabled models" ? p.models.length : needsAttention(p))) &&
+        [name(p), providerHost(p.base_url), ...p.models].some((s) =>
+          s.toLowerCase().includes(query.trim().toLowerCase()),
+        ),
+    )
+    .sort((a, b) => Number(b.is_default) - Number(a.is_default));
   return (
-    <div className="space-y-5">
-      {draft ? (
-        <>
-          <Button
-            variant="ghost"
-            disabled={busy}
-            onClick={() => {
-              if (dirty && !window.confirm("Discard changes and return to providers?")) return;
-              setDraft(undefined);
-              setError("");
-              setNotice("");
-              setRemoving(false);
-            }}
-          >
-            <ArrowLeftIcon />
-            All providers
+    <div className="space-y-5 text-sm">
+      {error && (
+        <div role="alert">
+          Could not load provider settings.{" "}
+          <Button variant="outline" onClick={() => setReload((n) => n + 1)}>
+            Retry
           </Button>
-          <form
-            className="space-y-5 rounded-xl border p-5"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (!valid || busy) return;
-              void perform(async () => {
-                const next = await api<Catalog>(`providers/${encodeURIComponent(draft.id)}`, {
-                  method: "PUT",
-                  body: JSON.stringify(request),
-                });
-                setCatalog(next);
-                setDraft(undefined);
-                changed();
-                setNotice("");
-              });
-            }}
-          >
-            <h3 className="font-medium">{editing ? "Edit provider" : "Add provider"}</h3>
-            <div className="space-y-2">
-              <span id="provider-type-label" className="text-sm font-medium">
-                Provider type
-              </span>
-              <Menu.Root>
-                <Menu.Trigger
-                  render={
-                    <Button
-                      type="button"
-                      variant="outline"
-                      disabled={busy}
-                      aria-labelledby="provider-type-label"
-                      className="w-full justify-between"
-                    />
+        </div>
+      )}
+      {!catalog && !error && <p role="status">Loading providers…</p>}
+      {catalog && (
+        <>
+          <div className="grid grid-cols-3 divide-x overflow-hidden rounded-xl border">
+            {Object.entries(stats).map(([label, count]) => (
+              <button
+                key={label}
+                aria-pressed={filter === label}
+                onClick={() => setFilter(filter === label ? "Providers" : label)}
+                className="flex flex-col gap-1 p-3 text-left hover:bg-muted/50 aria-pressed:bg-muted/70 sm:px-5"
+              >
+                <span className="text-xs text-muted-foreground">{label}</span>
+                <strong
+                  className={
+                    label === "Needs attention" && count
+                      ? "text-xl text-amber-600"
+                      : "text-xl font-medium"
                   }
                 >
-                  {preset?.name ?? draft.adapter}
-                  <ChevronDownIcon className="size-4" />
-                </Menu.Trigger>
-                <Menu.Portal>
-                  <Menu.Positioner sideOffset={6} className="z-50">
-                    <Menu.Popup className="max-h-72 w-72 max-w-[90vw] overflow-y-auto rounded-xl border bg-popover p-1.5 text-popover-foreground shadow-lg outline-none">
-                      <Menu.RadioGroup
-                        value={draft.adapter}
-                        onValueChange={(adapter) => {
-                          const preset = catalog?.presets.find((p) => p.adapter === adapter);
-                          update({
-                            adapter,
-                            id: editing ?? nextProviderId(adapter, catalog?.providers ?? []),
-                            base_url: preset?.base_url ?? "",
-                            key: "",
-                            models: [""],
-                            default_model: "",
-                            available_models: [],
-                          });
-                        }}
-                      >
-                        {catalog?.presets.map((p) => (
-                          <Menu.RadioItem
-                            key={p.adapter}
-                            value={p.adapter}
-                            className="flex min-h-9 items-center justify-between gap-3 rounded-lg px-3 py-2 text-sm outline-none data-[highlighted]:bg-accent"
-                          >
-                            {p.name}
-                            <Menu.RadioItemIndicator>
-                              <CheckIcon className="size-3.5" />
-                            </Menu.RadioItemIndicator>
-                          </Menu.RadioItem>
-                        ))}
-                      </Menu.RadioGroup>
-                    </Menu.Popup>
-                  </Menu.Positioner>
-                </Menu.Portal>
-              </Menu.Root>
-            </div>
-            <label className="block space-y-2 text-sm font-medium">
-              <span>Base URL</span>
+                  {count}
+                </strong>
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            {providers.length > 3 || query ? (
               <Input
-                required
-                type="url"
-                disabled={busy}
-                value={draft.base_url}
-                onChange={(e) =>
-                  update({
-                    base_url: e.target.value,
-                    models: [""],
-                    default_model: "",
-                    available_models: [],
-                  })
-                }
+                type="search"
+                aria-label="Search providers"
+                placeholder="Search providers or models"
+                className="max-w-xs"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
               />
-            </label>
-            <label className="block space-y-2 text-sm font-medium">
-              <span>API key {preset && !preset.key_required ? "(optional)" : ""}</span>
-              <Input
-                type="password"
-                autoComplete="new-password"
-                disabled={busy}
-                value={draft.key}
-                placeholder={
-                  previous?.key_configured &&
-                  previous.adapter === draft.adapter &&
-                  previous.base_url === draft.base_url
-                    ? "Configured — leave blank to keep"
-                    : "Enter API key"
-                }
-                onChange={(e) => update({ key: e.target.value })}
-              />
-            </label>
-            <fieldset className="space-y-2" disabled={busy}>
-              <legend className="mb-2 text-sm font-medium">Enabled models</legend>
-              {previous?.checked_at && (
-                <p className="text-xs text-muted-foreground">
-                  Last directory check: {new Date(previous.checked_at).toLocaleString()}
-                </p>
-              )}
-              {!!draft.available_models.length && (
-                <div className="max-h-56 space-y-2 overflow-y-auto rounded-lg border p-3">
-                  <p className="text-xs text-muted-foreground">
-                    Discovered for this connection. Select models to show in the model menu.
-                  </p>
-                  {draft.available_models.map((id) => (
-                    <label key={id} className="flex items-center gap-2 text-sm font-normal">
-                      <input
-                        type="checkbox"
-                        checked={draft.models.some((m) => m.trim() === id)}
-                        onChange={(e) =>
-                          update({
-                            models: e.target.checked
-                              ? [...draft.models.filter((m) => m.trim()), id]
-                              : draft.models.filter((m) => m.trim() !== id),
-                          })
-                        }
-                      />
-                      <span className="break-all">{id}</span>
-                    </label>
-                  ))}
-                </div>
-              )}
-              {previous && (
-                <div className="space-y-1 text-xs font-normal text-muted-foreground">
-                  <p>{modelDiscovery(previous.discovery_status)}</p>
-                  {previous.discovery_error && <p>{previous.discovery_error}</p>}
-                  <p>
-                    Model discovery is separate from chat availability. Status refers to the saved
-                    configuration.
-                  </p>
-                </div>
-              )}
-              {draft.models.map((model, index) => (
-                <div key={index} className="flex gap-2">
-                  <Input
-                    aria-label={`Model ID ${index + 1}`}
-                    value={model}
-                    placeholder="Model ID"
-                    onChange={(e) =>
-                      update({
-                        models: draft.models.map((m, i) => (i === index ? e.target.value : m)),
-                      })
-                    }
-                  />
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    aria-label={`Remove model ${index + 1}`}
-                    onClick={() => update({ models: draft.models.filter((_, i) => i !== index) })}
-                  >
-                    Remove
-                  </Button>
-                </div>
-              ))}
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => update({ models: [...draft.models, ""] })}
-              >
-                <PlusIcon />
-                Add model
-              </Button>
-              <p className="text-xs text-muted-foreground">
-                Only enabled models appear in chat. You can also add a model ID manually.
-              </p>
-              <label className="block space-y-2 text-sm font-medium">
-                <span>Default model for this provider</span>
-                <select
-                  className="w-full rounded-md border bg-background px-3 py-2"
-                  value={draft.default_model}
-                  disabled={!draft.models.some((m) => m.trim())}
-                  onChange={(e) => update({ default_model: e.target.value })}
-                >
-                  {!draft.default_model && <option value="">Choose an enabled model</option>}
-                  {[...new Set(draft.models.map((m) => m.trim()).filter(Boolean))].map((id) => (
-                    <option key={id} value={id}>
-                      {id}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </fieldset>
-            <label className="flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
-                disabled={busy || previous?.is_default}
-                checked={draft.make_default}
-                onChange={(e) => update({ make_default: e.target.checked })}
-              />
-              Use as default provider
-            </label>
-            {(draft.make_default || previous?.is_default) &&
-              !draft.models.some((m) => m.trim()) && (
-                <p role="alert" className="text-sm text-destructive">
-                  Enable at least one model for the default provider.
-                </p>
-              )}
-            <div className="flex flex-wrap justify-end gap-2">
-              <Button
-                type="button"
-                variant="outline"
-                disabled={busy || !validConnection}
-                onClick={() =>
-                  void perform(async () => {
-                    const result = await api<{ models: string[] }>(
-                      `providers/${encodeURIComponent(draft.id)}/test`,
-                      { method: "POST", body: JSON.stringify(request) },
-                    );
-                    setNotice(`Model list fetched. ${result.models.length} models found.`);
-                    setDirty(true);
-                    setDraft((current) =>
-                      current ? { ...current, available_models: result.models } : current,
-                    );
-                  })
-                }
-              >
-                Fetch model list
-              </Button>
-              <Button type="submit" disabled={busy || !valid}>
-                {busy ? "Working…" : "Save"}
-              </Button>
-            </div>
-          </form>
-          {editing && (
-            <section className="space-y-3 rounded-xl border p-5">
-              <h3 className="text-sm font-medium">Delete provider</h3>
-              <p className="text-sm text-muted-foreground">
-                Existing conversations using these models will need a new selection. Choose another
-                default provider first if this is the current default.
-              </p>
-              {removing ? (
-                <div className="flex gap-2">
-                  <Button variant="outline" disabled={busy} onClick={() => setRemoving(false)}>
-                    Cancel
-                  </Button>
-                  <Button
-                    variant="destructive"
-                    disabled={busy}
-                    onClick={() =>
-                      void perform(async () => {
-                        setCatalog(
-                          await api<Catalog>(`providers/${encodeURIComponent(editing)}`, {
-                            method: "DELETE",
-                          }),
-                        );
-                        setDraft(undefined);
-                        setRemoving(false);
-                        changed();
-                        setNotice("Provider deleted.");
-                      })
-                    }
-                  >
-                    Confirm deletion
-                  </Button>
-                </div>
-              ) : (
-                <Button variant="outline" disabled={busy} onClick={() => setRemoving(true)}>
-                  Delete provider
-                </Button>
-              )}
-            </section>
-          )}
-        </>
-      ) : (
-        <>
-          <div className="flex justify-end">
-            <Button
-              disabled={!catalog || busy}
-              onClick={() => {
-                const preset = catalog?.presets[0];
-                if (!preset) return;
-                setDirty(false);
-                setEditing(undefined);
-                setError("");
-                setNotice("");
-                setRemoving(false);
-                setDraft({
-                  id: nextProviderId(preset.adapter, catalog?.providers ?? []),
-                  adapter: preset.adapter,
-                  base_url: preset.base_url ?? "",
-                  key: "",
-                  models: [""],
-                  make_default: false,
-                  default_model: "",
-                  available_models: [],
-                });
-              }}
-            >
-              <PlusIcon />
+            ) : (
+              <h3 className="font-medium">Connections</h3>
+            )}
+            <Button disabled={!catalog.presets.length} onClick={() => setEditing(null)}>
+              <Plus />
               Add provider
             </Button>
           </div>
-          {!catalog && !error && (
-            <p role="status" className="text-sm text-muted-foreground">
-              Loading providers…
-            </p>
-          )}
-          {catalog?.providers.map((provider) => (
-            <button
-              type="button"
-              key={provider.id}
-              className="flex w-full flex-wrap items-center justify-between gap-3 rounded-xl border p-5 text-left outline-none hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring"
-              onClick={() => {
-                setDirty(false);
-                setEditing(provider.id);
-                setDraft({
-                  id: provider.id,
-                  adapter: provider.adapter,
-                  base_url: provider.base_url,
-                  key: "",
-                  models: provider.models.length ? provider.models : [""],
-                  make_default: provider.is_default,
-                  default_model: provider.default_model ?? provider.models[0] ?? "",
-                  available_models: provider.available_models ?? [],
-                });
-                setError("");
-                setNotice("");
-                setRemoving(false);
+          <div className="divide-y overflow-hidden rounded-xl border">
+            {rows.map((p) => {
+              const status = providerConnection(p.status);
+              return (
+                <button
+                  key={p.id}
+                  onClick={() => setEditing(p)}
+                  className="flex w-full items-center gap-3 p-4 text-left hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-inset"
+                >
+                  {mark(name(p))}
+                  <span className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2">
+                    <span className="grid min-w-0 flex-1 basis-44 gap-1">
+                      <span className="truncate font-medium">
+                        {name(p)}{" "}
+                        {p.is_default && (
+                          <span className="ml-1 rounded-md bg-secondary px-2 py-0.5 text-xs text-secondary-foreground">
+                            Default
+                          </span>
+                        )}
+                      </span>
+                      <span className="truncate text-xs text-muted-foreground">
+                        {providerHost(p.base_url) || "Invalid URL"} · {p.models.length} enabled
+                      </span>
+                    </span>
+                    <span className="grid min-w-0 gap-1 text-xs text-muted-foreground sm:justify-items-end">
+                      <span className="flex items-center gap-2">
+                        <span className={"size-2 shrink-0 rounded-full " + status.tone} />
+                        {status.label}
+                      </span>
+                      <span className="max-w-52 truncate">
+                        {p.discovery_status === "stale" || p.discovery_error
+                          ? "Model list outdated"
+                          : p.default_model || "No default model"}
+                      </span>
+                    </span>
+                  </span>
+                  <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
+                </button>
+              );
+            })}
+            {!rows.length && (
+              <p className="p-8 text-center text-muted-foreground">
+                {providers.length ? "No matching providers." : "Add a provider to get started."}
+              </p>
+            )}
+          </div>
+          {editing !== undefined && (
+            <ProviderEditor
+              catalog={catalog}
+              previous={editing}
+              close={(next) => {
+                setEditing(undefined);
+                if (next) {
+                  setCatalog(next);
+                  setFilter("Providers");
+                  setQuery("");
+                  window.dispatchEvent(new Event("kyler:providers-changed"));
+                }
               }}
-            >
-              <div className="min-w-0">
-                <h3 className="font-medium">
-                  {catalog?.presets.find((preset) => preset.adapter === provider.adapter)?.name ??
-                    provider.adapter}
-                  {provider.is_default && (
-                    <span className="ml-2 text-xs text-muted-foreground">Default provider</span>
-                  )}
-                </h3>
-                <p className="mt-1 break-all text-sm text-muted-foreground">{provider.base_url}</p>
-                <p className="mt-2 text-xs text-muted-foreground">
-                  {provider.models.length} models
-                  {provider.default_model ? ` · Default: ${provider.default_model}` : ""}
-                </p>
-              </div>
-              <span className="inline-flex items-center gap-2 rounded-full bg-accent px-3 py-1 text-xs">
-                <span
-                  aria-hidden="true"
-                  className={`size-2 shrink-0 rounded-full ${providerConnection(provider.status).tone}`}
-                />
-                {providerConnection(provider.status).label}
-              </span>
-            </button>
-          ))}
-          {catalog && !catalog.providers.length && (
-            <p className="text-sm text-muted-foreground">
-              Add a provider to start choosing models in chat.
-            </p>
+            />
           )}
         </>
       )}
-      {notice && (
-        <p role="status" className="text-sm text-muted-foreground">
-          {notice}
-        </p>
-      )}
-      {error && (
-        <div role="alert" className="space-y-2 text-sm text-destructive">
-          <p>{error}</p>
-          {!catalog && (
-            <Button variant="outline" onClick={() => setReload((value) => value + 1)}>
-              Retry
-            </Button>
-          )}
-        </div>
-      )}
     </div>
+  );
+}
+
+function initialDraft(
+  catalog: Catalog,
+  preset: Pick<Preset, "adapter" | "base_url">,
+  previous?: Provider | null,
+): Draft {
+  const models = previous?.models ?? [];
+  return {
+    id: previous?.id ?? nextProviderId(preset.adapter, catalog.providers),
+    adapter: preset.adapter,
+    base_url: previous?.base_url ?? preset.base_url ?? "",
+    key: "",
+    models,
+    make_default: previous?.is_default ?? false,
+    default_model: previous?.default_model ?? models[0] ?? "",
+    available_models: previous?.available_models ?? [],
+  };
+}
+function failure(message: string) {
+  const hint = discoveryHint(message);
+  if (hint) return hint;
+  if (/401|authentication|unauthorized/i.test(message))
+    return "Authentication failed. Check the API key.";
+  if (/403|forbidden|permission/i.test(message))
+    return "Permission denied. Check access for this key.";
+  if (/429|rate limit/i.test(message)) return "Rate limited. Try again later.";
+  if (/timeout|timed out/i.test(message)) return "Connection timed out. Check the endpoint.";
+  return "Request failed. Check the URL, key, model IDs and server configuration.";
+}
+
+function ProviderEditor({
+  catalog,
+  previous,
+  close,
+}: {
+  catalog: Catalog;
+  previous: Provider | null;
+  close: (next?: Catalog) => void;
+}) {
+  const [draft, setDraft] = useState<Draft | undefined>(() =>
+    previous ? initialDraft(catalog, previous, previous) : undefined,
+  );
+  const [search, setSearch] = useState("");
+  const [dirty, setDirty] = useState(false);
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const [checked, setChecked] = useState("");
+  const [replace, setReplace] = useState(false);
+  const [reveal, setReveal] = useState(false);
+  const [pending, setPending] = useState("");
+  const [deleting, setDeleting] = useState(false);
+  const preset = catalog.presets.find((p) => p.adapter === draft?.adapter);
+  function dismiss() {
+    if (!busy && (!(dirty || pending.trim()) || window.confirm("Discard unsaved changes?")))
+      close();
+  }
+  function update(patch: Partial<Draft>) {
+    setDirty(true);
+    setError("");
+    setDeleting(false);
+    setDraft((d) => (d ? { ...d, ...patch } : d));
+  }
+  function resetConnection(patch: Partial<Draft>) {
+    setChecked("");
+    setReplace(false);
+    setReveal(false);
+    setPending("");
+    update({ key: "", available_models: [], ...patch });
+  }
+  const same =
+    previous &&
+    previous.adapter === draft?.adapter &&
+    previous.base_url.replace(/\/+$/, "") === draft.base_url.trim().replace(/\/+$/, "");
+  const stored = same && previous.key_configured;
+  const testedSaved = !!checked && same && !draft?.key;
+  const invalidKey = !!draft?.key && !/^[!-~]{1,4096}$/.test(draft.key);
+  const valid =
+    draft &&
+    validProviderUrl(draft.base_url) &&
+    /^[a-zA-Z0-9_-]{1,128}$/.test(draft.id) &&
+    (draft.key ? !invalidKey : !replace && (stored || !preset?.key_required)) &&
+    draft.models.length <= 1000;
+  async function run(action: "test" | "save" | "delete") {
+    if (!draft || busy) return;
+    setBusy(action);
+    setError("");
+    setChecked("");
+    const path = "providers/" + encodeURIComponent(draft.id);
+    const body = JSON.stringify({
+      adapter: draft.adapter,
+      base_url: draft.base_url.trim(),
+      models: draft.models,
+      default_model: draft.default_model || null,
+      key: draft.key || null,
+      make_default: draft.make_default,
+    });
+    try {
+      if (action === "test") {
+        const result = await api<{ models: string[] }>(path + "/test", { method: "POST", body });
+        const available_models = modelIds(result.models);
+        setDraft({ ...draft, available_models });
+        setChecked(available_models.length + " models found · " + new Date().toLocaleTimeString());
+      } else
+        close(
+          await api<Catalog>(
+            path,
+            action === "delete" ? { method: "DELETE" } : { method: "PUT", body },
+          ),
+        );
+    } catch (reason) {
+      setError(failure(reason instanceof Error ? reason.message : ""));
+    } finally {
+      setBusy("");
+    }
+  }
+  return (
+    <Sheet
+      open
+      onOpenChange={(open) => {
+        if (!open) dismiss();
+      }}
+    >
+      <SheetContent
+        showCloseButton={!busy}
+        className="gap-0 data-[side=right]:w-full data-[side=right]:sm:max-w-[34rem]"
+      >
+        <SheetHeader className="border-b px-5 pr-12">
+          <SheetTitle>{draft ? (preset?.name ?? draft.adapter) : "Add provider"}</SheetTitle>
+          <SheetDescription>
+            {draft
+              ? previous
+                ? "Edit connection and models"
+                : "Set up connection and models"
+              : "Choose a provider type."}
+          </SheetDescription>
+        </SheetHeader>
+        {!draft ? (
+          <div className="min-h-0 overflow-y-auto p-5">
+            <Input
+              type="search"
+              placeholder="Search provider types"
+              aria-label="Search provider types"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            <div className="mt-3 space-y-1 empty:after:content-['No_matching_providers']">
+              {catalog.presets
+                .filter((p) =>
+                  [p.name, p.adapter].some((v) =>
+                    v.toLowerCase().includes(search.trim().toLowerCase()),
+                  ),
+                )
+                .map((p) => (
+                  <button
+                    key={p.adapter}
+                    className="flex w-full items-center gap-3 rounded-xl p-2 text-left hover:bg-muted"
+                    onClick={() => setDraft(initialDraft(catalog, p))}
+                  >
+                    {mark(p.name)}
+                    <span className="grid flex-1 gap-1">
+                      <span className="font-medium">{p.name}</span>
+                      <span className="text-xs text-muted-foreground">
+                        {providerHost(p.base_url ?? "") || "Custom endpoint"}
+                      </span>
+                    </span>
+                    <ChevronRight className="size-4" />
+                  </button>
+                ))}
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              <fieldset disabled={!!busy || deleting} className="min-w-0 space-y-5 p-5">
+                <label className="grid gap-2 font-medium">
+                  Base URL
+                  <Input
+                    type="url"
+                    value={draft.base_url}
+                    placeholder="https://"
+                    onChange={(e) => resetConnection({ base_url: e.target.value })}
+                  />
+                </label>
+                {draft.base_url && !validProviderUrl(draft.base_url) && (
+                  <p role="alert">
+                    Use HTTP or HTTPS without credentials, query parameters or fragments.
+                  </p>
+                )}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium">
+                      API key {preset && !preset.key_required ? "(optional)" : ""}
+                    </span>
+                    {stored && (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => {
+                          setReplace(!replace);
+                          setReveal(false);
+                          setChecked("");
+                          if (draft.key)
+                            update({ key: "", available_models: previous.available_models });
+                        }}
+                      >
+                        {replace ? "Cancel replacement" : "Change"}
+                      </Button>
+                    )}
+                  </div>
+                  {stored && !replace ? (
+                    <p className="flex items-center gap-2 text-xs text-muted-foreground">
+                      <KeyRound className="size-4" />
+                      Key configured
+                    </p>
+                  ) : (
+                    <div className="flex gap-2">
+                      <Input
+                        aria-label="API key"
+                        type={reveal ? "text" : "password"}
+                        autoComplete="new-password"
+                        placeholder="Enter API key"
+                        value={draft.key}
+                        onChange={(e) => {
+                          setChecked("");
+                          update({ key: e.target.value, available_models: [] });
+                        }}
+                      />
+                      <Button
+                        size="icon"
+                        variant="outline"
+                        aria-label={reveal ? "Hide key" : "Show key"}
+                        onClick={() => setReveal(!reveal)}
+                      >
+                        {reveal ? <EyeOff /> : <Eye />}
+                      </Button>
+                    </div>
+                  )}
+                </div>
+                <div className="space-y-2">
+                  {invalidKey && (
+                    <p role="alert" className="text-xs text-destructive">
+                      Use up to 4,096 printable ASCII characters without spaces.
+                    </p>
+                  )}
+                  <Button variant="outline" disabled={!valid || !!busy} onClick={() => run("test")}>
+                    {busy === "test" && <LoaderCircle className="animate-spin" />}Test &amp; fetch
+                    models
+                  </Button>
+                  <p className="text-xs text-muted-foreground" role="status">
+                    {checked ? (
+                      <span className="inline-flex items-center gap-1">
+                        <Check className="size-3 text-emerald-500" />
+                        {checked}
+                      </span>
+                    ) : (
+                      "Checks the model list only. No chat request is sent."
+                    )}
+                  </p>
+                </div>
+                <ProviderModelPicker
+                  key={draft.adapter + ":" + draft.base_url}
+                  draft={draft}
+                  update={update}
+                  pending={pending}
+                  setPending={setPending}
+                  verified={
+                    !!checked || !!(same && !replace && previous.discovery_status === "ready")
+                  }
+                />
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    disabled={previous?.is_default}
+                    checked={draft.make_default}
+                    onChange={(e) => update({ make_default: e.target.checked })}
+                  />
+                  Use as default provider
+                </label>
+                {previous?.is_default && (
+                  <p className="text-xs text-muted-foreground">
+                    Choose another default provider before deleting this one.
+                  </p>
+                )}
+                <details className="border-t pt-4">
+                  <summary className="cursor-pointer font-medium">Advanced</summary>
+                  <label className="mt-4 grid gap-2">
+                    Provider type
+                    <select
+                      className="rounded-lg border bg-background p-2"
+                      value={draft.adapter}
+                      onChange={(e) => {
+                        const p = catalog.presets.find((item) => item.adapter === e.target.value);
+                        if (
+                          p &&
+                          window.confirm("Reset the URL, key and models for this provider type?")
+                        )
+                          resetConnection({
+                            ...initialDraft(catalog, p),
+                            id: previous?.id ?? nextProviderId(p.adapter, catalog.providers),
+                            make_default: draft.make_default,
+                          });
+                      }}
+                    >
+                      {!preset && <option>{draft.adapter}</option>}
+                      {catalog.presets.map((p) => (
+                        <option key={p.adapter} value={p.adapter}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {previous && (
+                    <div className="mt-4 space-y-1 text-xs text-muted-foreground">
+                      <p>
+                        Saved connection ·{" "}
+                        {
+                          providerConnection(
+                            testedSaved && previous.status === "untested"
+                              ? "reachable"
+                              : previous.status,
+                          ).label
+                        }
+                      </p>
+                      <p>{modelDiscovery(testedSaved ? "ready" : previous.discovery_status)}</p>
+                      {!testedSaved && previous.discovery_error && (
+                        <p>{failure(previous.discovery_error)}</p>
+                      )}
+                      {!testedSaved && previous.checked_at != null && (
+                        <p>Last checked · {new Date(previous.checked_at).toLocaleString()}</p>
+                      )}
+                    </div>
+                  )}
+                </details>
+              </fieldset>
+            </div>
+            <div className="space-y-3 border-t p-4">
+              {error && (
+                <p role="alert" className="text-destructive">
+                  {error}
+                </p>
+              )}
+              {deleting ? (
+                <>
+                  <p>Delete this connection? Existing conversations may need a different model.</p>
+                  <div className="flex justify-end gap-2">
+                    <Button variant="outline" disabled={!!busy} onClick={() => setDeleting(false)}>
+                      Cancel
+                    </Button>
+                    <Button variant="destructive" disabled={!!busy} onClick={() => run("delete")}>
+                      Confirm deletion
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  {draft.models.length > 1000 ? (
+                    <p>Enable up to 1,000 models.</p>
+                  ) : draft.make_default && !draft.models.length ? (
+                    <p>Enable a model for the default provider.</p>
+                  ) : pending.trim() ? (
+                    <p>Add or clear the pending model IDs before saving.</p>
+                  ) : null}
+                  <div className="flex gap-2">
+                    {previous && !previous.is_default && (
+                      <Button
+                        variant="destructive"
+                        disabled={!!busy}
+                        onClick={() => setDeleting(true)}
+                      >
+                        Delete
+                      </Button>
+                    )}
+                    <Button
+                      className="ml-auto"
+                      variant="outline"
+                      disabled={!!busy}
+                      onClick={dismiss}
+                    >
+                      Cancel
+                    </Button>
+                    <Button
+                      disabled={
+                        !!busy ||
+                        !valid ||
+                        !!pending.trim() ||
+                        (draft.make_default && !draft.models.length)
+                      }
+                      onClick={() => run("save")}
+                    >
+                      {busy === "save" ? "Saving…" : "Save"}
+                    </Button>
+                  </div>
+                </>
+              )}
+            </div>
+          </>
+        )}
+      </SheetContent>
+    </Sheet>
   );
 }

@@ -174,14 +174,33 @@ pub async fn list_models(
 
 async fn discovery_response(request: reqwest::RequestBuilder) -> Result<serde_json::Value> {
     let mut response = request.send().await.map_err(|e| {
-        failure(
-            if e.is_timeout() {
-                "timeout"
-            } else {
-                "network_error"
-            },
-            "Model discovery connection failed",
-        )
+        if e.is_timeout() {
+            return failure("timeout", "Model discovery timed out");
+        }
+        // Only expose fixed diagnostics. The source chain can contain private URLs.
+        let mut cause = std::error::Error::source(&e);
+        let mut reason = "connection failed";
+        while let Some(source) = cause {
+            let message = source.to_string().to_ascii_lowercase();
+            if message.contains("dns") || message.contains("lookup address") {
+                reason = "DNS lookup failed";
+                break;
+            }
+            if message.contains("certificate") || message.contains("tls") {
+                reason = "TLS handshake failed";
+                break;
+            }
+            if let Some(io) = source.downcast_ref::<std::io::Error>() {
+                reason = match io.kind() {
+                    std::io::ErrorKind::ConnectionRefused => "connection refused",
+                    std::io::ErrorKind::ConnectionReset => "connection reset",
+                    std::io::ErrorKind::NetworkUnreachable => "network unreachable",
+                    _ => reason,
+                };
+            }
+            cause = source.source();
+        }
+        failure("network_error", format!("Model discovery {reason}"))
     })?;
     if !response.status().is_success() {
         let status = response.status().as_u16();

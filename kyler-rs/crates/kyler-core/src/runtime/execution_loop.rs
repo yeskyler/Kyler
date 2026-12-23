@@ -24,6 +24,19 @@ use backon::{ExponentialBuilder, Retryable};
 use kyler_protocol::api::event::ExecutionProgress;
 
 impl Agent {
+    fn chat_error(&self, error: anyhow::Error) -> ModelError {
+        let network = error.chain().any(|source| matches!(source.downcast_ref::<async_openai::error::OpenAIError>(),Some(async_openai::error::OpenAIError::Reqwest(e)) if e.is_connect()));
+        let failure = ModelError::wrap(error);
+        if let Some(snapshot) = &self.model_snapshot
+            && let Some(status) = failure
+                .chat_failure()
+                .or(network.then_some("network_error"))
+        {
+            snapshot.record_chat(status);
+        }
+        failure
+    }
+
     pub(super) async fn run_loop(
         &self,
         session: &mut Session,
@@ -273,7 +286,8 @@ impl Agent {
                         continue;
                     }
                     Err(error) => {
-                        return Err(ModelError::wrap(error)
+                        return Err(self
+                            .chat_error(error)
                             .with_model(&self.model, protocol)
                             .into());
                     }
@@ -291,9 +305,13 @@ impl Agent {
                     .when(kyler_provider::error::retryable),
                 )
                 .await
-                .map_err(|error| ModelError::wrap(error.into()).with_model(&self.model, protocol))?
                 .map_err(|error| {
-                    ModelError::wrap(error.into()).with_model(&self.model, protocol)
+                    self.chat_error(error.into())
+                        .with_model(&self.model, protocol)
+                })?
+                .map_err(|error| {
+                    self.chat_error(error.into())
+                        .with_model(&self.model, protocol)
                 })?;
                 let request_elapsed = request_started.elapsed();
                 self.observe(super::observation::RuntimeObservation::FirstModelEvent);
@@ -340,6 +358,9 @@ impl Agent {
                     ModelStep::Complete(message.content, message.tool_calls)
                 }
             };
+            if let Some(snapshot) = &self.model_snapshot {
+                snapshot.record_chat("connected");
+            }
             let (content, tool_calls) = match step {
                 ModelStep::Complete(content, calls) => (content, calls),
                 ModelStep::Truncated {

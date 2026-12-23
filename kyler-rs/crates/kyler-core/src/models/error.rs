@@ -211,6 +211,18 @@ impl ModelError {
         );
         Self { kind, details }
     }
+    pub(crate) fn chat_failure(&self) -> Option<&'static str> {
+        use kyler_provider::error::FailureKind;
+        match (self.details.http_status, self.kind) {
+            (Some(403), _) => Some("permission_denied"),
+            (Some(401), _) | (_, Kind::Provider(FailureKind::Authentication)) => {
+                Some("authentication_failed")
+            }
+            (_, Kind::Provider(FailureKind::Timeout)) => Some("timeout"),
+            (Some(500..=599), _) => Some("unavailable"),
+            _ => None,
+        }
+    }
     pub fn with_model(mut self, model: &str, protocol: WireProtocol) -> Self {
         self.details.model = Some(model.into());
         self.details.protocol = Some(protocol);

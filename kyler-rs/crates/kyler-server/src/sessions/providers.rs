@@ -260,6 +260,11 @@ impl RunManager {
         )
         .await
         .map_err(|error| ApiError::bad(&format!("Model list refresh failed: {error}")))?;
+        if let Some(registry) = self.agent.model_registry() {
+            registry
+                .record_directory_test(id, &provider, models.clone())
+                .await;
+        }
         Ok(ProviderTest {
             models: models.into_iter().map(|m| m.id).collect(),
         })

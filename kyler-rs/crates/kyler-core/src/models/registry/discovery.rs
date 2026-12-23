@@ -14,6 +14,11 @@ use kyler_provider::{Adapter, OutputTokenParameter, discovery::DiscoveredModel};
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub(super) struct Cache(pub BTreeMap<String, Vec<DiscoveredModel>>);
+pub(super) fn same_connection(a: &ProviderSettings, b: &ProviderSettings) -> bool {
+    a.base_url.trim_end_matches('/') == b.base_url.trim_end_matches('/')
+        && Adapter::resolve(a.adapter, &a.base_url).0 == Adapter::resolve(b.adapter, &b.base_url).0
+        && a.api_key.expose() == b.api_key.expose()
+}
 fn identity(name: &str, p: &ProviderSettings) -> String {
     format!(
         "{:x}",
@@ -191,6 +196,39 @@ impl ModelRegistry {
             }
         });
     }
+    /// A draft probe can update the saved directory only for the same credentials and endpoint.
+    pub async fn record_directory_test(
+        &self,
+        id: &str,
+        tested: &ProviderSettings,
+        entries: Vec<DiscoveredModel>,
+    ) {
+        let _refresh = self.refresh.lock().await;
+        let Ok(mut current) = self.current.write() else {
+            return;
+        };
+        let providers = current.config.effective_models().providers;
+        let Some(saved) = providers
+            .get(id)
+            .filter(|saved| same_connection(saved, tested))
+        else {
+            return;
+        };
+        let Some(status) = current.statuses.iter_mut().find(|s| s.provider == id) else {
+            return;
+        };
+        status.status = "ready".into();
+        status.connection_status = "reachable".into();
+        status.error = None;
+        status.checked_at = Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64,
+        );
+        current.discovered.0.insert(identity(id, saved), entries);
+    }
+
     pub async fn refresh_discovery(&self) -> Result<ModelCatalog> {
         let _refresh = self.refresh.lock().await;
         let (config, revision, mut cache) = {
@@ -231,9 +269,8 @@ impl ModelRegistry {
         for (name, p, result) in results {
             let key = identity(&name, &p);
             let connection_status = match &result {
-                Some(Ok(_)) => "connected",
-                Some(Err(e)) => kyler_provider::discovery::connection_status(e),
-                None => "untested",
+                Some(Ok(_)) => "reachable",
+                _ => "untested",
             };
             let (status, error) = match result {
                 Some(Ok(entries)) => {
@@ -280,6 +317,7 @@ impl ModelRegistry {
         if write_cache(&config, &candidate.discovered).is_err() {
             tracing::warn!("Model catalog cache could not be saved");
         }
+        candidate.inherit_health(&current);
         *current = candidate;
         Ok(Self::describe(&current))
     }
@@ -344,14 +382,43 @@ mod tests {
         let stale = restarted.refresh_discovery().await.unwrap();
         assert_eq!(stale.models.len(), 1);
         assert_eq!(stale.providers[0].status, "stale");
+        assert_eq!(stale.providers[0].connection_status, "untested");
+        let active = restarted.resolve(None).unwrap();
+        active.record_chat("connected");
+        let refreshed = restarted.refresh_discovery().await.unwrap();
+        assert_eq!(refreshed.providers[0].connection_status, "connected");
+        assert_eq!(refreshed.providers[0].status, "stale");
+        let saved = &config.models.providers["fixture"];
+        let mut draft = saved.clone();
+        draft.base_url.push_str("/other");
+        restarted
+            .record_directory_test("fixture", &draft, vec![])
+            .await;
+        assert_eq!(restarted.catalog().providers[0].status, "stale");
+        restarted
+            .record_directory_test("fixture", saved, registry.discovered_model_ids("fixture"))
+            .await;
+        assert_eq!(restarted.catalog().providers[0].status, "ready");
+        assert!(restarted.catalog().providers[0].error.is_none());
         assert_eq!(
-            stale.providers[0].connection_status,
+            restarted.catalog().providers[0].connection_status,
+            "connected"
+        );
+        active.record_chat("authentication_failed");
+        assert_eq!(
+            restarted.catalog().providers[0].connection_status,
             "authentication_failed"
         );
         assert!(!serde_json::to_string(&stale).unwrap().contains("PRIVATE"));
         assert_eq!(old.info.revision, catalog.revision);
         config.models.providers.get_mut("fixture").unwrap().api_key =
             kyler_config::SecretString::new("ROTATED_FIXTURE_KEY");
+        restarted.reload(&config).unwrap();
+        active.record_chat("connected");
+        assert_eq!(
+            restarted.catalog().providers[0].connection_status,
+            "untested"
+        );
         assert!(
             ModelRegistry::new(&config)
                 .unwrap()

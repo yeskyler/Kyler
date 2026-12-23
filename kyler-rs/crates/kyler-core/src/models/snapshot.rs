@@ -1,11 +1,22 @@
 //! Immutable model and context-budget settings bound to an execution.
 use crate::context::ContextPolicy;
 
+use std::sync::{Arc, Mutex};
+
 use kyler_config::{OutputTokenParameter, ProviderSettings, SecretString};
 use kyler_protocol::api::models::{ModelConnectionSettings, ModelInfo};
 
+#[derive(Clone, Default)]
+pub(super) struct ChatHealth(Arc<Mutex<Option<&'static str>>>);
+impl ChatHealth {
+    pub(super) fn status(&self) -> Option<&'static str> {
+        *self.0.lock().ok()?
+    }
+}
+
 #[derive(Clone)]
 pub struct ModelSnapshot {
+    pub(super) health: ChatHealth,
     pub adapter: kyler_provider::Adapter,
     pub(crate) protocol_kind: kyler_provider::WireProtocol,
     pub(crate) adapter_kind: kyler_provider::AdapterKind,
@@ -20,6 +31,12 @@ pub struct ModelSnapshot {
 }
 
 impl ModelSnapshot {
+    pub(crate) fn record_chat(&self, status: &'static str) {
+        if let Ok(mut last) = self.health.0.lock() {
+            *last = Some(status);
+        }
+    }
+
     /// Connection and protocol are part of preference identity; credentials are not.
     pub fn preference_key(&self) -> String {
         use sha2::{Digest, Sha256};

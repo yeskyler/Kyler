@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   providerModelGroups,
+  providerHost,
+  validProviderUrl,
+  modelIds,
+  selectModels,
   nextProviderId,
   providerTypeName,
 } from "../lib/kyler/provider-models.ts";
@@ -98,4 +102,33 @@ test("provider labels show only the type and internal IDs are generated without 
     "deepseek-3",
   );
   assert.equal(nextProviderId("openai", [{ id: "default" }]), "openai");
+});
+
+test("provider list only exposes the host and port", () => {
+  assert.equal(providerHost("https://user:pass@example.org:8443/v1?q=hidden"), "example.org:8443");
+  assert.equal(providerHost("invalid"), "");
+  assert.equal(providerHost("file:///tmp"), "");
+});
+test("batch selection preserves hidden choices and falls back when the default is removed", () => {
+  assert.deepEqual(modelIds([" a", "a", "", " b "]), ["a", "b"]);
+  assert.deepEqual(selectModels(["a", "b"], ["b", "c"], true, "b"), {
+    models: ["a", "b", "c"],
+    default_model: "b",
+  });
+  assert.deepEqual(selectModels(["a", "b"], ["b"], false, "b"), {
+    models: ["a"],
+    default_model: "a",
+  });
+  assert.deepEqual(selectModels(["a"], ["a"], false, "a"), { models: [], default_model: "" });
+});
+
+test("endpoint validation follows server URL restrictions", () => {
+  assert.equal(validProviderUrl("http://localhost:8000/v1"), true);
+  for (const url of [
+    "https://name@example.org",
+    "https://example.org?q=1",
+    "https://example.org#section",
+    "invalid",
+  ])
+    assert.equal(validProviderUrl(url), false);
 });

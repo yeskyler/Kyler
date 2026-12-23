@@ -46,3 +46,36 @@ export function nextProviderId(adapter: string, existing: readonly { id: string 
   for (let suffix = 2; ids.has(id); suffix++) id = `${adapter}-${suffix}`;
   return id;
 }
+
+export function providerHost(value: string) {
+  try {
+    const url = new URL(value);
+    if (["http:", "https:"].includes(url.protocol)) return url.host;
+  } catch {
+    // Never fall back to displaying raw connection details.
+  }
+  return "";
+}
+
+export function modelIds(values: string[]) {
+  return [...new Set(values.map((value) => value.trim()).filter(Boolean))];
+}
+
+export function selectModels(
+  current: string[],
+  visible: string[],
+  enable: boolean,
+  preferred: string,
+) {
+  const removed = new Set(visible);
+  const models = enable
+    ? modelIds([...current, ...visible])
+    : current.filter((id) => !removed.has(id));
+  return { models, default_model: models.includes(preferred) ? preferred : (models[0] ?? "") };
+}
+
+export function validProviderUrl(value: string) {
+  if (!providerHost(value) || /[?#]/.test(value)) return false;
+  const url = new URL(value);
+  return !url.username && !url.password;
+}
