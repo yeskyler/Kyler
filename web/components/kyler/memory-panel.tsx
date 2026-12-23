@@ -1,7 +1,10 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Bar, BarChart, CartesianGrid, Tooltip, XAxis, YAxis } from "recharts";
+import Markdown from "react-markdown";
+import { useIsMobile } from "@/hooks/use-mobile";
+import { watchInspection } from "@/lib/kyler/inspection-refresh";
+import { Distribution, Meter, Switch, ActivityChart } from "./inspection-charts";
 import { BrainIcon, SearchIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -10,30 +13,45 @@ import { api, KylerApiError } from "@/lib/kyler/client";
 import { canActivateMemory, type MemoryStatus, type MemoryDetails } from "@/lib/kyler/memory";
 import {
   inspectionTime,
-  memoryActivityBuckets,
+  memoryRange,
   memoryTagCounts,
   type MemoryInspection,
 } from "@/lib/kyler/inspection";
 import {
-  ChartFrame,
-  ChartKey,
-  ChartTooltip,
   InspectionCard,
   InspectionEmpty,
   InspectionError,
-  InspectionMetrics,
   InspectionSkeleton,
-  axisStyle,
   chartColors,
 } from "./inspection-ui";
 
+const statuses = [
+  { id: "active", label: "Active", color: chartColors[1] },
+  { id: "candidate", label: "Pending", color: chartColors[2] },
+  { id: "rejected", label: "Rejected", color: "var(--muted-foreground)" },
+  { id: "invalid", label: "Invalid", color: "var(--destructive)" },
+] as const;
+const operations = [
+  { key: "searches", name: "Searches", color: chartColors[0] },
+  { key: "writes", name: "Saves", color: chartColors[1] },
+  { key: "deletes", name: "Deletes", color: "var(--destructive)" },
+  { key: "other", name: "Other", color: chartColors[3] },
+];
+
 export function MemoryPanel({ session, active = true }: { session: string; active?: boolean }) {
+  const mobile = useIsMobile();
+  const list = useRef<HTMLDivElement>(null);
+  const [revision, setRevision] = useState(0);
+  const [range, setRange] = useState("All");
+  const [mode, setMode] = useState("Types");
+  const [kind, setKind] = useState("");
+  const [copyState, setCopyState] = useState("");
   const [data, setData] = useState<MemoryInspection>();
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
   const [tag, setTag] = useState("");
   const [usedOnly, setUsedOnly] = useState(false);
-  const [status, setStatus] = useState<MemoryStatus | "all">("candidate");
+  const [status, setStatus] = useState<MemoryStatus | "all">("all");
   const [selected, setSelected] = useState<MemoryDetails>();
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -86,11 +104,11 @@ export function MemoryPanel({ session, active = true }: { session: string; activ
       setSelected(undefined);
       setConfirmed(false);
       setNotice(`Memory marked ${next}.`);
-      const value = await api<MemoryInspection>(`sessions/${session}/memory/inspect`);
-      if (current === generation.current) setData(value);
+      setRevision((r) => r + 1);
     } catch (failure) {
       if (current !== generation.current) return;
       if (failure instanceof KylerApiError && failure.status === 409) {
+        setRevision((r) => r + 1);
         setSelected(undefined);
         setConfirmed(false);
         setReviewError("Content changed. Reopen the current memory and review it again.");
@@ -101,56 +119,42 @@ export function MemoryPanel({ session, active = true }: { session: string; activ
   }
   useEffect(() => {
     if (!active) return;
-    const controller = new AbortController();
-    let busy = false;
-    async function refresh() {
-      if (busy || document.visibilityState === "hidden") return;
-      busy = true;
-      try {
-        const value = await api<MemoryInspection>(`sessions/${session}/memory/inspect`, {
-          signal: controller.signal,
-        });
-        if (value.session_id !== session) throw new Error("Session memory mismatch.");
-        if (!controller.signal.aborted) {
-          setData(value);
-          setError("");
-        }
-      } catch (failure) {
-        if (!controller.signal.aborted) setError((failure as Error).message);
-      } finally {
-        busy = false;
-      }
-    }
-    void refresh();
-    const timer = setInterval(refresh, 5000);
-    return () => {
-      controller.abort();
-      clearInterval(timer);
-    };
-  }, [session, active]);
+    return watchInspection<MemoryInspection>(
+      session,
+      "memory/inspect",
+      true,
+      (value) => {
+        setData(value);
+        setError("");
+      },
+      setError,
+    );
+  }, [active, session, revision]);
+  useEffect(() => setCopyState(""), [data?.summary]);
   if (!data)
     return (
       <div className="space-y-5">
         <InspectionError>{error}</InspectionError>
         {error ? (
-          <InspectionEmpty>Memory is unavailable. Reopen this panel to retry.</InspectionEmpty>
+          <InspectionEmpty>Memory is unavailable. Retrying automatically.</InspectionEmpty>
         ) : (
           <InspectionSkeleton />
         )}
       </div>
     );
   const tags = memoryTagCounts(data.entries);
-  const activity = memoryActivityBuckets(data.activity).map((bucket) => ({
+  const activity = memoryRange(data.activity, range).map((bucket) => ({
     ...bucket,
     name: new Date(bucket.timestamp).toLocaleString([], {
       month: "short",
       day: "numeric",
-      hour: "2-digit",
+      hour: range === "24h" ? "2-digit" : undefined,
     }),
   }));
   const entries = data.entries.filter(
     (entry) =>
       (status === "all" || entry.status === status) &&
+      (!kind || entry.metadata.kind === kind) &&
       (!tag || entry.tags.includes(tag)) &&
       (!usedOnly || data.retrieved_keys.includes(entry.key)) &&
       `${entry.key} ${entry.content} ${entry.tags.join(" ")}`
@@ -161,284 +165,299 @@ export function MemoryPanel({ session, active = true }: { session: string; activ
   const clear = () => {
     setQuery("");
     setTag("");
+    setKind("");
     setUsedOnly(false);
     setStatus("all");
   };
+  const counts = statuses.map((option) => ({
+    ...option,
+    value: data.entries.filter((e) => e.status === option.id).length,
+  }));
+  const pending = counts.find((s) => s.id === "candidate")!.value;
+  const types = ["fact", "preference", "lesson", "procedure"]
+    .map((name) => ({ name, value: data.entries.filter((e) => e.metadata.kind === name).length }))
+    .sort((a, b) => b.value - a.value);
+  const distribution =
+    mode === "Types" ? types : tags.map((t) => ({ name: t.name, value: t.count }));
+  const jump = () => list.current?.scrollIntoView({ block: "start" });
+  const filterStatus = (value: MemoryStatus) => {
+    clear();
+    setStatus(value);
+    jump();
+  };
   return (
-    <div className="space-y-5">
+    <div className="@container space-y-4">
       <InspectionError>{error}</InspectionError>
-      <InspectionMetrics
-        items={[
-          {
-            label: "Active memories",
-            value: data.entries.filter((entry) => entry.status === "active").length,
-          },
-          { label: "Used in latest request", value: data.retrieved_keys.length },
-          { label: "Context compressions", value: data.compression_count },
-          {
-            label: "Summary",
-            value: data.summary ? "Available" : "Not needed",
-            hint: data.summary_timestamp_ms
-              ? inspectionTime(data.summary_timestamp_ms)
-              : "Generated during context compression",
-          },
-        ]}
-      />
-      <div className="grid items-start gap-5 xl:grid-cols-2">
-        <InspectionCard
-          title="Recent memory activity"
-          description={`Latest ${data.activity.length} operations, grouped by hour · includes failed attempts`}
-        >
-          {activity.length ? (
-            <>
-              {active && (
-                <ChartFrame label="Recent memory searches, saves and deletes">
-                  <BarChart data={activity}>
-                    <CartesianGrid vertical={false} strokeDasharray="3 3" />
-                    <XAxis
-                      dataKey="name"
-                      tick={axisStyle}
-                      axisLine={false}
-                      tickLine={false}
-                      minTickGap={30}
-                    />
-                    <YAxis
-                      tick={axisStyle}
-                      axisLine={false}
-                      tickLine={false}
-                      allowDecimals={false}
-                      width={30}
-                    />
-                    <Tooltip content={<ChartTooltip />} />
-                    <Bar
-                      dataKey="searches"
-                      name="Searches"
-                      stackId="memory"
-                      fill={chartColors[0]}
-                      maxBarSize={32}
-                    />
-                    <Bar dataKey="writes" name="Saves" stackId="memory" fill={chartColors[1]} />
-                    <Bar dataKey="deletes" name="Deletes" stackId="memory" fill={chartColors[2]} />
-                    <Bar dataKey="other" name="Other" stackId="memory" fill={chartColors[3]} />
-                  </BarChart>
-                </ChartFrame>
-              )}
-              <ChartKey
-                items={[
-                  { label: "Searches", color: chartColors[0] },
-                  { label: "Saves", color: chartColors[1] },
-                  { label: "Deletes", color: chartColors[2] },
-                  { label: "Other", color: chartColors[3] },
-                ]}
-              />
-            </>
-          ) : (
-            <InspectionEmpty>No explicit memory operations have been recorded.</InspectionEmpty>
-          )}
-        </InspectionCard>
-        <InspectionCard
-          title="Memory by tag"
-          description="Top eight tags · a fact can belong to more than one tag"
-        >
-          {tags.length ? (
-            <>
-              {active && (
-                <ChartFrame label="Saved facts per tag">
-                  <BarChart layout="vertical" data={tags} margin={{ right: 20 }}>
-                    <CartesianGrid horizontal={false} strokeDasharray="3 3" />
-                    <XAxis
-                      type="number"
-                      tick={axisStyle}
-                      tickLine={false}
-                      axisLine={false}
-                      allowDecimals={false}
-                    />
-                    <YAxis
-                      type="category"
-                      dataKey="name"
-                      tick={axisStyle}
-                      width={100}
-                      axisLine={false}
-                      tickLine={false}
-                      tickFormatter={(value: string) =>
-                        value.length > 15 ? `${value.slice(0, 14)}…` : value
-                      }
-                    />
-                    <Tooltip content={<ChartTooltip />} />
-                    <Bar
-                      dataKey="count"
-                      name="Facts"
-                      fill={chartColors[1]}
-                      radius={[0, 4, 4, 0]}
-                      maxBarSize={24}
-                      className="cursor-pointer"
-                      onClick={(value: unknown) => {
-                        const entry = value as { name?: string; payload?: { name?: string } };
-                        const name = entry.payload?.name ?? entry.name;
-                        if (name) setTag((current) => (current === name ? "" : name));
-                      }}
-                    />
-                  </BarChart>
-                </ChartFrame>
-              )}
-              <p className="mt-3 text-[11px] text-muted-foreground">
-                Select a bar to filter saved facts below.
-              </p>
-            </>
-          ) : (
-            <InspectionEmpty>Tag distribution appears when saved facts have tags.</InspectionEmpty>
-          )}
-        </InspectionCard>
-      </div>
-      <InspectionCard
-        title="Session summary"
-        description="Compressed conversation history used for continuation"
-      >
-        {data.summary ? (
-          <>
-            <details open={data.summary.length < 700}>
-              <summary className="cursor-pointer text-xs text-muted-foreground">
-                Read summary
-              </summary>
-              <p className="mt-4 whitespace-pre-wrap break-words text-sm leading-7">
-                {data.summary}
-              </p>
-            </details>
-            <p className="mt-4 border-t pt-3 text-[11px] text-muted-foreground">
-              Updated {inspectionTime(data.summary_timestamp_ms)} · Window starts at event{" "}
-              {data.summarized_events}
-            </p>
-          </>
-        ) : (
-          <InspectionEmpty>
-            No summary yet. It is created when context compression is needed.
-          </InspectionEmpty>
-        )}
-      </InspectionCard>
-      <InspectionCard
-        title="Memory"
-        description={`Scoped facts and experience · Last updated ${latestUpdate ? inspectionTime(latestUpdate) : "—"}`}
-      >
-        <InspectionError>{reviewError}</InspectionError>
-        {notice && (
-          <p role="status" className="mb-3 text-sm">
-            {notice}
-          </p>
-        )}
-        <div className="mb-5 flex flex-wrap items-center gap-3">
-          <select
-            aria-label="Memory status"
-            value={status}
-            disabled={busy}
-            onChange={(event) => setStatus(event.target.value as MemoryStatus | "all")}
-            className="h-9 rounded-lg border bg-background px-3 text-xs"
-          >
-            <option value="candidate">Candidates</option>
-            <option value="active">Active</option>
-            <option value="rejected">Rejected</option>
-            <option value="invalid">Invalid</option>
-            <option value="all">All statuses</option>
-          </select>
-          <div className="relative min-w-0 flex-1 basis-60">
-            <SearchIcon
-              aria-hidden
-              className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
-            />
-            <Input
-              aria-label="Search saved memory"
-              placeholder="Search facts, tags, or content…"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              className="h-9 pl-9"
-            />
-          </div>
-          <select
-            aria-label="Filter memory by tag"
-            value={tag}
-            onChange={(event) => setTag(event.target.value)}
-            className="h-9 max-w-48 rounded-lg border bg-background px-3 text-xs"
-          >
-            <option value="">All tags</option>
-            {[...new Set(data.entries.flatMap((entry) => entry.tags))].sort().map((value) => (
-              <option key={value} value={value}>
-                {value}
-              </option>
-            ))}
-          </select>
-          <Button
+      {pending > 0 && (
+        <div className="flex items-center justify-between gap-3 rounded-xl bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-300">
+          <span>
+            {pending} {pending === 1 ? "memory" : "memories"} awaiting review
+          </span>
+          <button
             type="button"
-            size="sm"
-            variant={usedOnly ? "secondary" : "outline"}
-            aria-pressed={usedOnly}
-            onClick={() => setUsedOnly(!usedOnly)}
+            className="font-medium hover:underline"
+            onClick={() => filterStatus("candidate")}
           >
-            Recently used
-          </Button>
-          {(query || tag || usedOnly || status !== "all") && (
-            <Button type="button" size="sm" variant="ghost" onClick={clear}>
-              <XIcon />
-              Clear
-            </Button>
-          )}
+            Review →
+          </button>
         </div>
-        <p className="mb-3 text-xs text-muted-foreground">
-          {entries.length} of {data.entries.length} memories
-        </p>
-        {!entries.length ? (
-          <InspectionEmpty>
-            {query || tag || usedOnly || status !== "all"
-              ? "No memories match these filters. Try another status or clear the filters."
-              : "No long-term facts saved yet. Conversation history is not automatically stored here."}
-          </InspectionEmpty>
-        ) : (
-          <div className="divide-y rounded-xl border">
-            {entries.map((entry) => (
-              <button
-                key={entry.key}
-                type="button"
-                disabled={busy}
-                onClick={() => void inspect(entry.key)}
-                className="flex w-full items-start gap-3 px-4 py-4 text-left outline-none transition-colors hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50"
-              >
-                <BrainIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-                <span className="min-w-0 flex-1">
-                  <span className="flex flex-wrap items-center gap-2">
-                    <span className="break-words text-sm font-medium">{entry.key}</span>
-                    <span className="rounded-md border px-2 py-0.5 text-[10px] capitalize">
-                      {entry.status}
+      )}
+      <div className="grid gap-4 @4xl:grid-cols-2">
+        <InspectionCard title="Memory overview">
+          <Distribution
+            label="Memories"
+            segments={counts.map((s) => ({
+              ...s,
+              selected: status === s.id,
+              onClick: () => filterStatus(s.id),
+            }))}
+          />
+        </InspectionCard>
+        <InspectionCard
+          title="Memory distribution"
+          action={
+            <Switch
+              options={["Types", "Tags"]}
+              label="Memory breakdown"
+              value={mode}
+              onChange={setMode}
+            />
+          }
+        >
+          {!distribution.length ? (
+            <p className="text-xs text-muted-foreground">No tags recorded.</p>
+          ) : (
+            <div className="max-h-48 space-y-2 overflow-y-auto">
+              {distribution.map((row, i) => (
+                <button
+                  key={row.name}
+                  type="button"
+                  className="block w-full rounded-lg p-1 text-left hover:bg-muted/40"
+                  onClick={() => {
+                    clear();
+                    if (mode === "Types") setKind(row.name);
+                    else setTag(row.name);
+                    jump();
+                  }}
+                >
+                  <span className="mb-1.5 flex items-center gap-3 text-xs tabular-nums">
+                    <span className="mr-auto truncate">
+                      {mode === "Types"
+                        ? row.name[0].toUpperCase() + row.name.slice(1) + "s"
+                        : "#" + row.name}
                     </span>
-                    {data.retrieved_keys.includes(entry.key) && (
-                      <span className="rounded-md bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
-                        Recently used
+                    {row.value}
+                    {mode === "Types" && data.entries.length > 0 && (
+                      <span className="w-10 text-right text-muted-foreground">
+                        {Math.round((row.value / data.entries.length) * 100)}%
                       </span>
                     )}
                   </span>
-                  <span className="mt-1.5 line-clamp-2 block text-xs leading-5 text-muted-foreground">
-                    {entry.content}
-                  </span>
-                  <span className="mt-2 flex flex-wrap gap-1.5">
-                    {entry.tags.map((value, index) => (
-                      <span
-                        key={`${value}-${index}`}
-                        className="rounded-md border px-1.5 py-0.5 text-[10px] text-muted-foreground"
-                      >
-                        {value}
-                      </span>
-                    ))}
-                  </span>
-                </span>
-                <time className="hidden shrink-0 text-[10px] text-muted-foreground sm:block">
-                  {inspectionTime(entry.updated_at)}
-                </time>
-              </button>
-            ))}
-          </div>
+                  <Meter
+                    value={
+                      (100 * row.value) /
+                      Math.max(1, mode === "Types" ? data.entries.length : distribution[0].value)
+                    }
+                    color={chartColors[i % chartColors.length]}
+                  />
+                </button>
+              ))}
+            </div>
+          )}
+        </InspectionCard>
+      </div>
+      <ActivityChart
+        active={active}
+        bars
+        title="Memory activity"
+        description="Based on up to 30 recent operations"
+        series={operations}
+        data={activity}
+        range={range}
+        change={setRange}
+        options={["24h", "7d", "All"]}
+      />
+      <details className="rounded-2xl border border-border/70 bg-card px-5 py-4">
+        <summary className="cursor-pointer text-sm font-medium">
+          Session summary{" "}
+          <span className="ml-2 text-xs font-normal text-muted-foreground">
+            {data.compression_count} compressions{" "}
+            {data.summary_timestamp_ms ? "· " + inspectionTime(data.summary_timestamp_ms) : ""}
+          </span>
+        </summary>
+        {data.summary ? (
+          <>
+            <div className="mt-4 max-h-64 space-y-3 overflow-auto break-words text-sm leading-6 [&_ul]:list-inside [&_ul]:list-disc [&_ol]:list-inside [&_ol]:list-decimal [&_pre]:whitespace-pre-wrap [&_a]:underline">
+              <Markdown skipHtml components={{ img: () => null }}>
+                {data.summary}
+              </Markdown>
+            </div>
+            <div className="mt-4 flex items-center justify-between border-t pt-3 text-xs text-muted-foreground">
+              Window starts at event {data.summarized_events}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(data.summary!);
+                    setCopyState("Copied");
+                  } catch {
+                    setCopyState("Copy failed · retry");
+                  }
+                }}
+              >
+                {copyState || "Copy summary"}
+              </Button>
+            </div>
+          </>
+        ) : (
+          <p className="mt-3 text-xs text-muted-foreground">No summary yet.</p>
         )}
-      </InspectionCard>
-      <InspectionCard
-        title="Memory operations"
-        description="Recent explicit tool calls, including failures and pending calls"
-      >
+      </details>
+      <div ref={list} className="scroll-mt-3">
+        <InspectionCard
+          title="Memories"
+          description={latestUpdate ? "Updated " + inspectionTime(latestUpdate) : undefined}
+          action={
+            <span className="text-xs text-muted-foreground">
+              {entries.length} / {data.entries.length}
+            </span>
+          }
+        >
+          <InspectionError>{reviewError}</InspectionError>
+          {notice && (
+            <p role="status" className="mb-3 text-sm">
+              {notice}
+            </p>
+          )}
+          <div className="mb-5 flex flex-wrap items-center gap-3">
+            <select
+              aria-label="Memory status"
+              value={status}
+              disabled={busy}
+              onChange={(event) => setStatus(event.target.value as MemoryStatus | "all")}
+              className="h-9 rounded-lg border bg-background px-3 text-xs"
+            >
+              <option value="candidate">Candidates</option>
+              <option value="active">Active</option>
+              <option value="rejected">Rejected</option>
+              <option value="invalid">Invalid</option>
+              <option value="all">All statuses</option>
+            </select>
+            <div className="relative min-w-0 flex-1 basis-60">
+              <SearchIcon
+                aria-hidden
+                className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+              />
+              <Input
+                aria-label="Search saved memory"
+                placeholder="Search facts, tags, or content…"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                className="h-9 pl-9"
+              />
+            </div>
+            <select
+              aria-label="Filter memory by tag"
+              value={tag}
+              onChange={(event) => setTag(event.target.value)}
+              className="h-9 max-w-48 rounded-lg border bg-background px-3 text-xs"
+            >
+              <option value="">All tags</option>
+              {[...new Set(data.entries.flatMap((entry) => entry.tags))].sort().map((value) => (
+                <option key={value} value={value}>
+                  {value}
+                </option>
+              ))}
+            </select>
+            <Button
+              type="button"
+              size="sm"
+              variant={usedOnly ? "secondary" : "outline"}
+              aria-pressed={usedOnly}
+              onClick={() => setUsedOnly(!usedOnly)}
+            >
+              Recently used
+            </Button>
+            {kind && (
+              <button
+                type="button"
+                className="rounded-lg bg-muted px-2 py-1 text-xs capitalize"
+                onClick={() => setKind("")}
+              >
+                {kind} ×
+              </button>
+            )}
+            {(query || tag || kind || usedOnly || status !== "all") && (
+              <Button type="button" size="sm" variant="ghost" onClick={clear}>
+                <XIcon />
+                Clear
+              </Button>
+            )}
+          </div>
+          {!entries.length ? (
+            <InspectionEmpty>
+              {query || tag || kind || usedOnly || status !== "all"
+                ? "No memories match these filters. Try another status or clear the filters."
+                : "No long-term facts saved yet. Conversation history is not automatically stored here."}
+            </InspectionEmpty>
+          ) : (
+            <div className="divide-y">
+              {entries.map((entry) => (
+                <button
+                  key={entry.key}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void inspect(entry.key)}
+                  className="flex w-full items-start gap-3 px-4 py-4 text-left outline-none transition-colors hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50"
+                >
+                  <BrainIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+                  <span className="min-w-0 flex-1">
+                    <span className="flex flex-wrap items-center gap-2">
+                      <span className="break-words text-sm font-medium">{entry.key}</span>
+                      <span className="rounded-md border px-2 py-0.5 text-[10px] capitalize">
+                        {entry.status}
+                      </span>
+                      {data.retrieved_keys.includes(entry.key) && (
+                        <span className="rounded-md bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
+                          Recently used
+                        </span>
+                      )}
+                    </span>
+                    <span className="mt-1.5 line-clamp-2 block text-xs leading-5 text-muted-foreground">
+                      {entry.content}
+                    </span>
+                    <span className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] capitalize text-muted-foreground">
+                        {entry.metadata.kind}
+                      </span>
+                      {entry.tags.map((value, index) => (
+                        <span
+                          key={`${value}-${index}`}
+                          className="rounded-md border px-1.5 py-0.5 text-[10px] text-muted-foreground"
+                        >
+                          {value}
+                        </span>
+                      ))}
+                    </span>
+                  </span>
+                  <time className="hidden shrink-0 text-[10px] text-muted-foreground sm:block">
+                    {inspectionTime(entry.updated_at)}
+                  </time>
+                </button>
+              ))}
+            </div>
+          )}
+        </InspectionCard>
+      </div>
+      <details className="rounded-2xl border border-border/70 bg-card px-5 py-4">
+        <summary className="cursor-pointer text-sm font-medium">
+          Memory operations{" "}
+          <span className="ml-2 text-xs font-normal text-muted-foreground">
+            {data.activity.length} recent
+          </span>
+        </summary>
         {!data.activity.length ? (
           <InspectionEmpty>No memory operations recorded.</InspectionEmpty>
         ) : (
@@ -468,7 +487,7 @@ export function MemoryPanel({ session, active = true }: { session: string; activ
             </ol>
           </div>
         )}
-      </InspectionCard>
+      </details>
       <Sheet
         open={!!selected || (busy && !selected)}
         onOpenChange={(open) => {
@@ -478,7 +497,10 @@ export function MemoryPanel({ session, active = true }: { session: string; activ
           }
         }}
       >
-        <SheetContent className="gap-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl">
+        <SheetContent
+          side={mobile ? "bottom" : "right"}
+          className="gap-0 data-[side=bottom]:max-h-[90dvh] data-[side=right]:w-full data-[side=right]:sm:max-w-xl"
+        >
           <div className="shrink-0 border-b p-6 pr-12">
             <SheetTitle className="break-words text-xl font-semibold">
               {selected?.entry.key ?? "Opening memory…"}

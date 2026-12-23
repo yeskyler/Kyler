@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowDownIcon, ListTreeIcon, RefreshCwIcon, SearchIcon } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { ArrowDownIcon, ListTreeIcon, ChevronRightIcon, SearchIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { api } from "@/lib/kyler/client";
@@ -9,6 +9,7 @@ import {
   formatCheckpointTokens,
   inspectionTime,
   mergeRollout,
+  groupRollout,
   type RolloutDetail,
   type RolloutItem,
   type RolloutPage,
@@ -16,7 +17,7 @@ import {
 } from "@/lib/kyler/inspection";
 
 import { Sheet, SheetContent, SheetTitle, SheetDescription } from "@/components/ui/sheet";
-import { InspectionMetrics } from "./inspection-ui";
+import { watchInspection } from "@/lib/kyler/inspection-refresh";
 import { RolloutCharts } from "./rollout-charts";
 
 function Empty({ children }: { children: ReactNode }) {
@@ -207,15 +208,14 @@ export function RolloutPanel({
 }) {
   const [items, setItems] = useState<RolloutItem[]>([]);
   const [more, setMore] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [filter, setFilter] = useState("activity");
   const [query, setQuery] = useState("");
   const [follow, setFollow] = useState(false);
   const cursor = useRef(0);
-  const fetching = useRef(false);
+  const [tool, setTool] = useState("");
   const hasMore = useRef(false);
-  const operation = useRef<AbortController | null>(null);
   const log = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLElement | null>(null);
   useEffect(() => {
@@ -228,48 +228,33 @@ export function RolloutPanel({
     element.addEventListener("scroll", update, { passive: true });
     return () => element.removeEventListener("scroll", update);
   }, [active]);
-  const load = useCallback(async () => {
-    if (fetching.current) return;
-    fetching.current = true;
-    setBusy(true);
-    const controller = new AbortController();
-    operation.current = controller;
-    try {
-      const page = await api<RolloutPage>(
-        `sessions/${session}/rollout?cursor=${cursor.current}&limit=60`,
-        { signal: controller.signal },
-      );
-      if (page.session_id !== session) throw new Error("Rollout session mismatch.");
-      if (!controller.signal.aborted) {
-        setItems((items) => mergeRollout(items, page.items));
-        cursor.current = page.cursor;
-        hasMore.current = page.next_cursor != null;
-        setMore(hasMore.current);
-        setError("");
-      }
-    } catch (error) {
-      if (!controller.signal.aborted) setError((error as Error).message);
-    } finally {
-      fetching.current = false;
-      if (!controller.signal.aborted) setBusy(false);
-    }
-  }, [session]);
   useEffect(() => {
     if (!active) return;
-    void load();
-    const timer = setInterval(() => {
-      if (!hasMore.current && document.visibilityState !== "hidden") void load();
-    }, 3000);
-    return () => {
-      clearInterval(timer);
-      operation.current?.abort();
-    };
-  }, [load, active]);
+    return watchInspection<RolloutPage>(
+      session,
+      () => `rollout?cursor=${cursor.current}&limit=200`,
+      true,
+      (page) => {
+        if (page.items.length) setItems((previous) => mergeRollout(previous, page.items));
+        hasMore.current = page.next_cursor != null && page.cursor > cursor.current;
+        cursor.current = page.cursor;
+        setMore(hasMore.current);
+        setError("");
+        setBusy(false);
+      },
+      (message) => {
+        setBusy(false);
+        setError(message + " Retrying automatically.");
+      },
+      () => hasMore.current,
+    );
+  }, [active, session]);
   useEffect(() => {
     const element = scroller.current;
     if (active && follow && element) element.scrollTop = element.scrollHeight;
   }, [items.length, follow, filter, active]);
   const visible = items
+    .filter((item) => !tool || (item.kind === "tool" && item.title.split(", ").includes(tool)))
     .filter((item) =>
       filter === "all"
         ? true
@@ -285,168 +270,206 @@ export function RolloutPanel({
         .toLowerCase()
         .includes(query.trim().toLowerCase()),
     );
+  const groups = groupRollout(visible);
+  const errors = items.filter((item) => item.status === "failed").length;
+  const executions = new Map(analytics?.executions.map((e) => [e.execution_id, e]));
   return (
-    <div className="space-y-6">
+    <div className="@container space-y-4">
       <ErrorNotice text={error} />
-      <InspectionMetrics
-        items={[
-          {
-            label: "Executions",
-            value: analytics?.execution_count ?? "—",
-            hint: "Complete committed session",
-          },
-          {
-            label: "Tool calls",
-            value: analytics?.tool_calls ?? "—",
-            hint: "Unique committed calls",
-          },
-          {
-            label: "Failed tool calls",
-            value: analytics?.failed_tool_calls ?? "—",
-            hint: "Recorded error results",
-          },
-          {
-            label: "Last activity",
-            value: analytics?.last_activity_ms
-              ? new Date(analytics.last_activity_ms).toLocaleTimeString([], {
-                  hour: "2-digit",
-                  minute: "2-digit",
-                })
-              : "—",
-            hint: analytics
-              ? `${analytics.records.toLocaleString()} committed records`
-              : "Chart history not loaded",
-          },
-        ]}
-      />
-      <RolloutCharts
-        analytics={analytics}
-        active={active}
-        onTool={(name) => {
-          setQuery(name);
-          setFilter("tool");
-        }}
-      />
-      <div className="flex flex-wrap items-center gap-3 rounded-xl border border-border/65 bg-card/50 p-3">
-        <div className="relative min-w-0 flex-1 basis-48">
-          <SearchIcon
-            aria-hidden
-            className="absolute left-2.5 top-2.5 size-3.5 text-muted-foreground"
-          />
-          <Input
-            aria-label="Search rollout events"
-            placeholder="Find a tool, event, or execution"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            className="h-9 bg-background/60 pl-8 text-xs"
-          />
-        </div>
-        <select
-          aria-label="Filter rollout events"
-          value={filter}
-          onChange={(event) => setFilter(event.target.value)}
-          className="h-9 min-w-0 rounded-lg border border-border/70 bg-background/60 px-3 text-xs"
-        >
-          {[
-            ["activity", "Activity"],
-            ["all", "All records"],
-            ["message", "Messages"],
-            ["tool", "Tools"],
-            ["errors", "Errors"],
-            ["context", "Context"],
-            ["execution", "Executions"],
-            ["subagent", "Subagents"],
-          ].map(([value, label]) => (
-            <option key={value} value={value}>
-              {label}
-            </option>
-          ))}
-        </select>
-        <Button
-          type="button"
-          size="sm"
-          variant={follow ? "secondary" : "outline"}
-          aria-pressed={follow}
-          disabled={more}
-          title={
-            more
-              ? "Load remaining events before following the latest."
-              : "Follow the latest committed events"
-          }
-          onClick={() => setFollow(!follow)}
-        >
-          <ArrowDownIcon className="size-3.5" />
-          {follow ? "Following" : "Follow latest"}
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon-xs"
-          aria-label="Refresh rollout"
-          title="Refresh rollout"
-          disabled={busy}
-          onClick={() => void load()}
-        >
-          <RefreshCwIcon className={`size-3.5 ${busy ? "animate-spin" : ""}`} />
-        </Button>
-      </div>
+      {analytics ? (
+        <RolloutCharts
+          analytics={analytics}
+          active={active}
+          onTool={(name) => {
+            setTool(name);
+            setFilter("tool");
+            setQuery("");
+            setFollow(false);
+            log.current?.scrollIntoView({ block: "start" });
+          }}
+        />
+      ) : (
+        <p className="text-sm text-muted-foreground">Waiting for session statistics…</p>
+      )}
       <div
         ref={log}
-        className="rounded-2xl border border-border/70 bg-card/60 p-5 sm:p-6"
         aria-label="Committed rollout timeline"
+        className="scroll-mt-3 rounded-2xl border border-border/70 bg-card p-4 sm:p-6"
       >
-        <div className="mb-5 flex items-center justify-between gap-3">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold">Execution timeline</h2>
-          <span className="text-[11px] text-muted-foreground">
-            {visible.length} of {items.length} loaded records
+          <span className="text-xs text-muted-foreground">
+            {visible.length} of {items.length} records {more ? "· Loading history…" : ""}
           </span>
         </div>
-        {!visible.length ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative min-w-0 flex-1 basis-48">
+            <SearchIcon
+              aria-hidden
+              className="absolute left-3 top-2.5 size-4 text-muted-foreground"
+            />
+            <Input
+              aria-label="Search rollout events"
+              placeholder="Search tools, events or executions…"
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setFollow(false);
+              }}
+              className="h-9 pl-9 text-xs"
+            />
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant={follow ? "secondary" : "outline"}
+            aria-pressed={follow}
+            onClick={() => setFollow(!follow)}
+          >
+            <ArrowDownIcon />
+            {follow ? "Following" : "Follow latest"}
+          </Button>
+        </div>
+        <div className="my-3 flex flex-wrap gap-1" role="group" aria-label="Filter rollout events">
+          {[
+            ["activity", "Activity"],
+            ["all", "All"],
+            ["message", "Messages"],
+            ["tool", "Tools"],
+            ["errors", errors ? "Errors · " + errors : "Errors"],
+          ].map(([id, label]) => (
+            <button
+              type="button"
+              key={id}
+              aria-pressed={filter === id}
+              onClick={() => {
+                setFilter(id);
+                setTool("");
+                setFollow(false);
+              }}
+              className="rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground hover:bg-muted aria-pressed:bg-muted aria-pressed:text-foreground"
+            >
+              {label}
+            </button>
+          ))}
+          <select
+            aria-label="More event filters"
+            value={["execution", "context", "subagent"].includes(filter) ? filter : ""}
+            onChange={(e) => {
+              setFilter(e.target.value || "activity");
+              setTool("");
+              setFollow(false);
+            }}
+            className="max-w-32 rounded-lg bg-background px-2 text-xs text-muted-foreground"
+          >
+            <option value="">More</option>
+            <option value="execution">Executions</option>
+            <option value="context">Context</option>
+            <option value="subagent">Subagents</option>
+          </select>
+          {tool && (
+            <button
+              type="button"
+              className="max-w-full truncate rounded-lg bg-muted px-2 text-xs"
+              onClick={() => setTool("")}
+              aria-label={"Clear tool filter " + tool}
+            >
+              {tool} ×
+            </button>
+          )}
+        </div>
+        {!groups.length ? (
           <Empty>
-            {busy
+            {busy || more
               ? "Loading rollout…"
-              : query || filter !== "activity"
-                ? "No matching loaded events. Try another filter or load more records."
-                : "No execution events recorded yet."}
+              : query || tool || filter !== "activity"
+                ? "No matching events."
+                : "No activity recorded yet."}
           </Empty>
         ) : (
-          visible.map((item, index) => (
-            <div key={item.seq}>
-              {item.execution_id &&
-                item.execution_id !== visible[index - 1]?.execution_id &&
-                (() => {
-                  const execution = analytics?.executions.find(
-                    (entry) => entry.execution_id === item.execution_id,
-                  );
-                  return (
-                    <div className="mb-1 mt-6 flex flex-wrap items-center justify-between gap-2 border-b pb-3 text-xs">
-                      <h3 title={item.execution_id} className="font-medium">
-                        Execution {item.execution_id.slice(0, 8)}
-                      </h3>
-                      <span className="text-[10px] text-muted-foreground">
-                        {execution?.status}
-                        {execution?.finished_at != null
-                          ? ` · ${((execution.finished_at - execution.started_at) / 1000).toFixed(1)}s`
-                          : ""}
-                        {execution ? ` · ${execution.steps} steps` : ""}
-                      </span>
-                    </div>
-                  );
-                })()}
-              <RecordRow session={session} item={item} />
-            </div>
+          groups.map(({ id, records }) => (
+            <ExecutionGroup
+              key={id ?? "session-events"}
+              session={session}
+              records={records}
+              execution={id ? executions.get(id) : undefined}
+              initialOpen={!!tool || !!query || filter === "errors"}
+            />
           ))
         )}
+        <p className="mt-4 text-[11px] text-muted-foreground">
+          Committed records only · Sensitive argument keys are redacted. Large outputs are
+          truncated.
+        </p>
       </div>
-      {more && (
-        <Button variant="outline" size="sm" disabled={busy} onClick={() => void load()}>
-          Load more events
-        </Button>
+    </div>
+  );
+}
+
+function ExecutionGroup({
+  session,
+  records,
+  execution,
+  initialOpen,
+}: {
+  session: string;
+  records: RolloutItem[];
+  execution?: InspectionAnalytics["executions"][number];
+  initialOpen: boolean;
+}) {
+  const [expanded, setExpanded] = useState<boolean>();
+  const open = expanded ?? initialOpen;
+  const id = records[0].execution_id;
+  const failed = records.filter((r) => r.status === "failed").length;
+  return (
+    <div className="border-t border-border/60">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setExpanded(!open)}
+        className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 rounded-lg py-3 text-left text-xs text-muted-foreground hover:bg-muted/40"
+      >
+        <ChevronRightIcon
+          className={`size-3.5 motion-safe:transition-transform ${open ? "rotate-90" : ""}`}
+        />
+        <time
+          title={inspectionTime(execution?.started_at ?? records[0].timestamp_ms)}
+          className="tabular-nums"
+        >
+          {new Date(execution?.started_at ?? records[0].timestamp_ms).toLocaleTimeString()}
+        </time>
+        <span title={id ?? undefined} className="mr-auto font-medium text-foreground">
+          {id ? "Execution " + id.slice(0, 8) : "Session records"}
+        </span>
+        <span>
+          {records.length} {records.length === 1 ? "event" : "events"}
+        </span>
+        {execution && (
+          <>
+            <span>{execution.steps} steps</span>
+            {execution.finished_at != null && (
+              <span className="tabular-nums">
+                {((execution.finished_at - execution.started_at) / 1000).toFixed(1)}s
+              </span>
+            )}
+            <span
+              className={
+                execution.status === "completed" ? "text-emerald-700 dark:text-emerald-400" : ""
+              }
+            >
+              {execution.status}
+            </span>
+          </>
+        )}
+        {failed > 0 && <span className="text-destructive">{failed} failed</span>}
+      </button>
+      {open && (
+        <div className="mb-3 ml-2 border-l pl-4">
+          {records.map((item) => (
+            <RecordRow key={item.seq} session={session} item={item} />
+          ))}
+        </div>
       )}
-      <p className="text-[10px] leading-5 text-muted-foreground">
-        Committed checkpoints only · List refreshes every 3s while open. Charts summarize the
-        complete session and refresh on opening, turn completion, focus or manual refresh. Sensitive
-        argument keys are redacted; large strings are shown as bounded previews.
-      </p>
     </div>
   );
 }

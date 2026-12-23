@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   contextUsage,
+  windowAllocation,
+  contextTrend,
+  type InspectionAnalytics,
   memoryTagCounts,
+  memoryRange,
+  groupRollout,
+  rolloutStats,
   memoryActivityBuckets,
   modelThroughput,
   contextComponents,
@@ -12,6 +18,7 @@ import {
   type RequestSnapshot,
   type RolloutItem,
 } from "../lib/kyler/inspection.ts";
+import { watchInspection } from "../lib/kyler/inspection-refresh.ts";
 import { permittedPath } from "../lib/kyler/server.ts";
 
 const request: RequestSnapshot = {
@@ -234,4 +241,188 @@ test("memory tag charts count facts once per tag and recent activity preserves f
   assert.equal(activity[1].deletes, 1);
   assert.equal(permittedPath("sessions/session-id/analytics", "GET"), true);
   assert.equal(permittedPath("sessions/session-id/analytics", "POST"), false);
+});
+
+test("window health uses the input limit and accounts for reservations", () => {
+  const allocation = windowAllocation({ ...request, provider_input_tokens: 760 });
+  assert.equal(allocation?.percent, 76);
+  assert.equal(allocation?.health, "Near limit");
+  assert.equal(allocation?.free, 120);
+  const full = windowAllocation({ ...request, provider_input_tokens: 950 });
+  assert.equal(full?.free, 0);
+  assert.equal(full?.overflow, 70);
+  assert.equal(
+    windowAllocation({ ...request, budget: { ...request.budget, context_tokens: 0 } }),
+    null,
+  );
+});
+
+test("trend ranges preserve request numbers and split changes in model or capacity", () => {
+  const data = {
+    context_request_count: 80,
+    context_requests: [1, 2, 3].map((i) => ({
+      execution_id: "e",
+      step: i,
+      timestamp_ms: i * 100,
+      model: "test",
+      capacity: i < 3 ? 1000 : 2000,
+      input_tokens: 100,
+      estimated: false,
+    })),
+    compactions: [{ timestamp_ms: 240, before_tokens: 800, after_tokens: 100, window_start: 1 }],
+  } as InspectionAnalytics;
+  const trend = contextTrend(data, 2, true);
+  assert.deepEqual(
+    trend.map((row) => row.input),
+    [10, null, 5],
+  );
+  assert.equal(trend[0].name, "#79");
+  assert.equal(trend[2].change, true);
+  assert.equal(trend[2].compression, true);
+  assert.equal(contextTrend(data, 0, false)[0].name, "#78");
+  assert.deepEqual(contextTrend(undefined, 0, true), []);
+});
+
+test("inspection polling retries, pauses when hidden and discards late responses", async (t) => {
+  const page = Object.assign(new EventTarget(), { hidden: false });
+  Object.defineProperty(globalThis, "document", { value: page, configurable: true });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = Promise.withResolvers<Response>();
+  let calls = 0;
+  const received: string[] = [];
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    if (calls === 1) throw new Error("offline");
+    if (calls === 2) return pending.promise;
+    return Response.json({ session_id: "s" });
+  });
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const stop = watchInspection(
+    "s",
+    "analytics",
+    true,
+    (value) => received.push(value.session_id),
+    (error) => received.push(error),
+  );
+  t.after(() => {
+    stop();
+    Reflect.deleteProperty(globalThis, "document");
+  });
+  await flush();
+  assert.deepEqual(received, ["offline"]);
+  t.mock.timers.tick(3000);
+  t.mock.timers.tick(9000);
+  assert.equal(calls, 2);
+  page.hidden = true;
+  page.dispatchEvent(new Event("visibilitychange"));
+  t.mock.timers.tick(9000);
+  assert.equal(calls, 2);
+  page.hidden = false;
+  page.dispatchEvent(new Event("visibilitychange"));
+  pending.resolve(Response.json({ session_id: "s" }));
+  await flush();
+  assert.deepEqual(received, ["offline", "s"]);
+  t.mock.timers.tick(3000);
+  await flush();
+  assert.equal(calls, 4);
+  stop();
+  t.mock.timers.tick(9000);
+  assert.equal(calls, 4);
+});
+
+test("rollout success excludes unresolved calls and durations exclude unfinished runs", () => {
+  const data = {
+    tools: [{ name: "read", calls: 5, succeeded: 3, failed: 1, pending: 1 }],
+    executions: [
+      { started_at: 1000, finished_at: 2500 },
+      { started_at: 3000, finished_at: null },
+    ],
+  } as InspectionAnalytics;
+  const stats = rolloutStats(data);
+  assert.equal(stats.rate, 75);
+  assert.equal(stats.average, 1500);
+  assert.equal(stats.pending, 1);
+  const empty = rolloutStats({ ...data, tools: [], executions: [] });
+  assert.equal(empty.rate, null);
+  assert.equal(empty.average, null);
+});
+
+test("timeline groups interleaved executions and retains session records", () => {
+  const items = ["a", null, "b", "a"].map((execution_id, seq) => ({
+    execution_id,
+    seq,
+    kind: "message",
+    title: "Hello",
+    timestamp_ms: 123,
+    status: null,
+  }));
+  assert.deepEqual(
+    groupRollout(items).map((group) => [group.id, group.records.map((r) => r.seq)]),
+    [
+      ["a", [0, 3]],
+      [null, [1]],
+      ["b", [2]],
+    ],
+  );
+});
+
+test("memory filters retain only operations inside the requested time range", () => {
+  const now = 1800000000000;
+  const activity = [0, 2, 9].map((days) => ({
+    execution_id: "a",
+    timestamp: now / 1000 - days * 86400,
+    call_id: "c",
+    key: null,
+    action: "search",
+    status: "success",
+  }));
+  for (const [range, expected] of [
+    ["24h", 1],
+    ["7d", 2],
+    ["All", 3],
+  ] as const) {
+    assert.equal(
+      memoryRange(activity, range, now).reduce((sum, b) => sum + b.searches, 0),
+      expected,
+    );
+  }
+});
+
+test("rollout catches up by cursor and returns to three-second polling", async (t) => {
+  const page = Object.assign(new EventTarget(), { hidden: false });
+  Object.defineProperty(globalThis, "document", { value: page, configurable: true });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const urls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    urls.push(url);
+    return Response.json({ session_id: "s", cursor: urls.length * 200 });
+  });
+  let cursor = 0;
+  const stop = watchInspection<{ session_id: string; cursor: number }>(
+    "s",
+    () => "rollout?cursor=" + cursor,
+    true,
+    (page) => {
+      cursor = page.cursor;
+    },
+    assert.fail,
+    () => cursor < 400,
+  );
+  t.after(() => {
+    stop();
+    Reflect.deleteProperty(globalThis, "document");
+  });
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  await flush();
+  t.mock.timers.tick(250);
+  await flush();
+  t.mock.timers.tick(2999);
+  await flush();
+  assert.equal(urls.length, 2);
+  t.mock.timers.tick(1);
+  await flush();
+  assert.deepEqual(
+    urls.map((url) => url.split("=")[1]),
+    ["0", "200", "400"],
+  );
 });

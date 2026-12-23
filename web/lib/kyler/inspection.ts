@@ -254,3 +254,126 @@ export function memoryActivityBuckets(activity: MemoryInspection["activity"]) {
   }
   return [...buckets.values()].sort((a, b) => a.timestamp - b.timestamp);
 }
+
+export function windowAllocation(request: RequestSnapshot) {
+  const usage = contextUsage(request);
+  if (!usage) return null;
+  const { input_limit, output_tokens, safety_tokens } = request.budget;
+  const remaining = usage.capacity - usage.tokens - output_tokens - safety_tokens;
+  const pressure = input_limit > 0 ? usage.tokens / input_limit : null;
+  return {
+    ...usage,
+    free: Math.max(0, remaining),
+    overflow: Math.max(0, -remaining),
+    health:
+      pressure === null
+        ? null
+        : pressure >= 0.95
+          ? "Near limit"
+          : pressure >= 0.8
+            ? "High"
+            : pressure >= 0.6
+              ? "Moderate"
+              : "Healthy",
+  };
+}
+
+export function contextTrend(
+  analytics: InspectionAnalytics | undefined,
+  limit: number,
+  percent: boolean,
+) {
+  const history = analytics?.context_requests ?? [];
+  const points = limit > 0 ? history.slice(-limit) : history;
+  const offset = Math.max(0, (analytics?.context_request_count ?? history.length) - points.length);
+  const markers = new Set(
+    (analytics?.compactions ?? []).flatMap((event) => {
+      if (!points.length || event.timestamp_ms < points[0].timestamp_ms) return [];
+      const index = points.findIndex((p) => p.timestamp_ms >= event.timestamp_ms);
+      return index < 0 ? [] : [index];
+    }),
+  );
+  return points.flatMap((point, index) => {
+    const prev = points[index - 1];
+    const change = !!prev && (point.model !== prev.model || point.capacity !== prev.capacity);
+    const row = {
+      ...point,
+      name: "#" + (offset + index + 1),
+      change,
+      compression: markers.has(index),
+      input: percent
+        ? point.capacity > 0
+          ? (100 * point.input_tokens) / point.capacity
+          : null
+        : point.input_tokens,
+      ceiling: percent ? 100 : point.capacity,
+    };
+    return change
+      ? [
+          {
+            ...row,
+            name: "gap-" + index,
+            input: null,
+            ceiling: null,
+            change: false,
+            compression: false,
+          },
+          row,
+        ]
+      : [row];
+  });
+}
+
+export function rolloutStats(data: InspectionAnalytics) {
+  const durations = data.executions.flatMap((e) =>
+    e.finished_at != null && e.finished_at >= e.started_at ? [e.finished_at - e.started_at] : [],
+  );
+  const totals = data.tools.reduce(
+    (acc, t) => ({
+      succeeded: acc.succeeded + t.succeeded,
+      failed: acc.failed + t.failed,
+      pending: acc.pending + t.pending,
+    }),
+    { succeeded: 0, failed: 0, pending: 0 },
+  );
+  const resolved = totals.succeeded + totals.failed;
+  return {
+    ...totals,
+    durations,
+    rate: resolved ? (100 * totals.succeeded) / resolved : null,
+    average: durations.length ? durations.reduce((a, b) => a + b, 0) / durations.length : null,
+  };
+}
+
+export function groupRollout(items: RolloutItem[]) {
+  const groups = new Map<string | null, RolloutItem[]>();
+  for (const item of items) {
+    const group = groups.get(item.execution_id);
+    if (group) group.push(item);
+    else groups.set(item.execution_id, [item]);
+  }
+  return Array.from(groups, ([id, records]) => ({ id, records }));
+}
+
+export function memoryRange(
+  activity: MemoryInspection["activity"],
+  range: string,
+  now = Date.now(),
+) {
+  const cutoff = range === "24h" ? now - 86400000 : range === "7d" ? now - 7 * 86400000 : 0;
+  const buckets = memoryActivityBuckets(activity.filter((e) => e.timestamp * 1000 >= cutoff));
+  if (range === "24h") return buckets;
+  const days = new Map<number, (typeof buckets)[number]>();
+  for (const b of buckets) {
+    const timestamp = new Date(b.timestamp).setHours(0, 0, 0, 0);
+    const day = days.get(timestamp);
+    if (!day) days.set(timestamp, { ...b, timestamp });
+    else {
+      day.searches += b.searches;
+      day.writes += b.writes;
+      day.deletes += b.deletes;
+      day.other += b.other;
+    }
+  }
+  return [...days.values()];
+}

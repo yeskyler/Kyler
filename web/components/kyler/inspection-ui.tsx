@@ -30,7 +30,7 @@ export function InspectionCard({
     <section
       className={`min-w-0 rounded-2xl border border-border/70 bg-card p-5 sm:p-6 ${className}`}
     >
-      <div className="mb-5 flex items-start justify-between gap-3">
+      <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-sm font-semibold tracking-tight">{title}</h2>
           {description && (

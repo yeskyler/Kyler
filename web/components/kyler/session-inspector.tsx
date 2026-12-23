@@ -1,18 +1,10 @@
 "use client";
 
-import {
-  createContext,
-  useContext,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { useAuiState } from "@assistant-ui/react";
-import { ArrowLeftIcon, BrainIcon, ChartPieIcon, ListTreeIcon, RefreshCwIcon } from "lucide-react";
+import { ArrowLeftIcon, BrainIcon, ChartPieIcon, ListTreeIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { api } from "@/lib/kyler/client";
+import { watchInspection } from "@/lib/kyler/inspection-refresh";
 import {
   contextUsage,
   modelThroughput,
@@ -35,9 +27,7 @@ type InspectionState = {
   setTab: (tab: InspectorTab | null) => void;
   context?: ContextInspection;
   analytics?: InspectionAnalytics;
-  analyticsLoading: boolean;
   analyticsError: string;
-  refreshAnalytics: () => Promise<void>;
   error: string;
   loading: boolean;
   active: boolean;
@@ -80,75 +70,46 @@ export function SessionInspectorProvider({
   const [loading, setLoading] = useState(true);
   const opener = useRef<HTMLButtonElement | null>(null);
   const [analytics, setAnalytics] = useState<InspectionAnalytics>();
-  const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const [analyticsError, setAnalyticsError] = useState("");
-  const analyticsOperation = useRef<AbortController | null>(null);
-  const refreshAnalytics = useCallback(async () => {
-    analyticsOperation.current?.abort();
-    const controller = new AbortController();
-    analyticsOperation.current = controller;
-    setAnalyticsLoading(true);
-    try {
-      const result = await api<InspectionAnalytics>(`sessions/${session}/analytics`, {
-        signal: controller.signal,
-      });
-      if (result.session_id !== session) throw new Error("Session analytics mismatch.");
-      if (!controller.signal.aborted) {
-        setAnalytics(result);
-        setAnalyticsError("");
-      }
-    } catch (failure) {
-      if (!controller.signal.aborted)
-        setAnalyticsError(`Chart history could not load: ${(failure as Error).message}`);
-    } finally {
-      if (!controller.signal.aborted) setAnalyticsLoading(false);
-    }
-  }, [session]);
   const running = useAuiState((state) => state.thread.isRunning);
+  const contextVisible = active && tab === "context";
+  const chartsVisible = active && (tab === "context" || tab === "rollout");
+  useEffect(() => {
+    setLoading(true);
+    setError("");
+    setAnalyticsError("");
+  }, [session]);
   useEffect(() => {
     if (!enabled) return;
-    const controller = new AbortController();
-    let busy = false;
-    async function refresh() {
-      if (busy || document.visibilityState === "hidden") return;
-      busy = true;
-      try {
-        const value = await api<ContextInspection>(`sessions/${session}/context`, {
-          signal: controller.signal,
-        });
-        if (value.session_id !== session) throw new Error("Session context mismatch.");
-        if (!controller.signal.aborted) {
-          setContext(value);
-          setError("");
-        }
-      } catch (error) {
-        if (!controller.signal.aborted) setError((error as Error).message);
-      } finally {
-        busy = false;
-        if (!controller.signal.aborted) setLoading(false);
-      }
-    }
-    void refresh();
-    const timer = running || active ? setInterval(refresh, 3000) : undefined;
-    document.addEventListener("visibilitychange", refresh);
-    return () => {
-      controller.abort();
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", refresh);
-    };
-  }, [session, running, active, enabled]);
+    return watchInspection<ContextInspection>(
+      session,
+      "context",
+      running || contextVisible,
+      (value) => {
+        setContext(value);
+        setError("");
+        setLoading(false);
+      },
+      (message) => {
+        setError(message);
+        setLoading(false);
+      },
+    );
+  }, [session, running, contextVisible, enabled]);
   useEffect(() => {
-    if (!active || !enabled) return;
-    void refreshAnalytics();
-    const focus = () => {
-      if (document.visibilityState !== "hidden") void refreshAnalytics();
-    };
-    window.addEventListener("focus", focus);
-    return () => {
-      analyticsOperation.current?.abort();
-      window.removeEventListener("focus", focus);
-    };
-  }, [active, enabled, running, refreshAnalytics]);
+    if (!enabled || !chartsVisible) return;
+    return watchInspection<InspectionAnalytics>(
+      session,
+      "analytics",
+      true,
+      (value) => {
+        setAnalytics(value);
+        setAnalyticsError("");
+      },
+      (message) =>
+        setAnalyticsError(`Chart history could not load. Retrying automatically. ${message}`),
+    );
+  }, [session, enabled, chartsVisible, running, tab]);
   return (
     <Inspection.Provider
       value={{
@@ -156,11 +117,9 @@ export function SessionInspectorProvider({
         name,
         tab,
         setTab,
-        context,
+        context: context?.session_id === session ? context : undefined,
         analytics: analytics?.session_id === session ? analytics : undefined,
-        analyticsLoading,
         analyticsError,
-        refreshAnalytics,
         error,
         loading,
         active,
@@ -195,13 +154,12 @@ export function SessionInspectorPage() {
     loading,
     analytics,
     analyticsError,
-    analyticsLoading,
-    refreshAnalytics,
   } = useInspection();
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     if (active) heading.current?.focus();
   }, [active]);
+  const budget = context?.latest_request?.budget ?? context?.next_request_budget;
   const selected = tabs.find((item) => item.id === tab);
   return (
     <section
@@ -210,7 +168,7 @@ export function SessionInspectorPage() {
       data-inspector-scroll
       aria-label="Session inspector"
     >
-      <header className="px-6 pb-0 pt-6 sm:px-10">
+      <header className="px-4 pb-0 pt-6 sm:px-10">
         <div className="mx-auto w-full max-w-6xl">
           <h1
             ref={heading}
@@ -219,22 +177,18 @@ export function SessionInspectorPage() {
           >
             {selected?.label ?? "Session inspector"}
           </h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {tab === "rollout"
-              ? "Execution history and committed checkpoints."
-              : tab === "memory"
-                ? "Session summary and saved workspace memory."
-                : "Model input, context budget, and compaction."}
-          </p>
-          <p title={name} className="mt-2 truncate text-xs text-muted-foreground">
+          <p title={name} className="mt-1 truncate text-sm text-muted-foreground">
+            {tab === "context" && budget
+              ? `${budget.model} · ${tokenCount(budget.context_tokens)} context window · `
+              : ""}
             {name}
           </p>
-          {analyticsError && (
+          {analyticsError && tab !== "memory" && (
             <p role="alert" className="mt-3 text-xs text-destructive">
               {analyticsError}
             </p>
           )}
-          <div className="mt-5 flex items-center justify-between gap-4">
+          <div className="mt-4 overflow-x-auto">
             <div role="tablist" aria-label="Session inspection" className="flex gap-1">
               {tabs.map(({ id, label, Icon }) => (
                 <button
@@ -266,17 +220,6 @@ export function SessionInspectorPage() {
                 </button>
               ))}
             </div>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={analyticsLoading}
-              aria-label="Refresh charts"
-              onClick={() => void refreshAnalytics()}
-            >
-              <RefreshCwIcon className={`size-3.5 ${analyticsLoading ? "animate-spin" : ""}`} />
-              <span className="hidden sm:inline">Refresh charts</span>
-            </Button>
           </div>
         </div>
       </header>
@@ -285,7 +228,7 @@ export function SessionInspectorPage() {
           <div
             key={id}
             hidden={tab !== id}
-            className="px-6 py-6 sm:px-10"
+            className="px-4 py-5 sm:px-10"
             id={`inspect-panel-${id}`}
             role="tabpanel"
             aria-labelledby={`inspect-tab-${id}`}
@@ -294,13 +237,14 @@ export function SessionInspectorPage() {
             <div className="mx-auto w-full max-w-6xl">
               {visited[id] && id === "rollout" && (
                 <RolloutPanel
+                  key={session}
                   session={session}
                   active={active && tab === id}
                   analytics={analytics}
                 />
               )}
               {visited[id] && id === "memory" && (
-                <MemoryPanel session={session} active={active && tab === id} />
+                <MemoryPanel key={session} session={session} active={active && tab === id} />
               )}
               {visited[id] && id === "context" && (
                 <ContextPanel
