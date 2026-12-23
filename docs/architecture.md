@@ -24,10 +24,11 @@ flowchart TD
     Client --> Server
     Messaging[Messaging platforms and external bridges] --> Channel[kyler-channel adapter and queues]
     Channel --> Server
+    Automation[kyler-scheduler: scheduled runs] --> Server
     Server --> Threads
     Runtime[kyler-core runtime]
     Runtime --> Provider[kyler-provider: protocol and capability adaptation]
-    Provider --> Model[Configured model: Responses or Chat Completions]
+    Provider --> Model[Configured model: Responses, Chat Completions, Anthropic Messages or Gemini]
     Runtime --> Tools[Tools and integrations]
     Tools --> Worker[Sandbox worker and managed processes]
     Server --> Store[Session store and Rollout]
@@ -258,6 +259,11 @@ runs scripts, model requests, commands or connectors. The compatibility facade a
 catalog imports. The skill crate embeds each built-in package from its own
 directory, including SKILL.md and any registered resources. Built-in virtual
 paths stay stable, and fingerprints cover the complete package.
+
+The four built-in skills are `review-agent`, `skill-creator`, `skill-installer`
+and `skill-distiller`. Default user packages share the user skill directory
+with custom and explicitly published skills. Project packages have a separate
+workspace scope. See [reviewed learning](learning.md) for draft publication.
 
 The standalone manager treats configured user/project source directories as
 host-authorized skill control-plane roots. Arbitrary local imports and project

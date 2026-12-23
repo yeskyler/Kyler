@@ -1,19 +1,18 @@
 # Kyler Agent Architecture
 
-The overview puts **Agent Runtime** at the center of the system. Its clockwise
-loop assembles context, streams model inference, dispatches authorized tools,
-and records results before assembling the next request.
+Web, HTTP clients, Channels and Automations enter through the Rust service.
+TUI and ACP use local hosts. Both paths reach the **ThreadManager** in
+`kyler-gateway`, which coordinates session operations and structured events
+around the shared **Agent Runtime** in `kyler-core`.
 
-Web and HTTP clients enter through the authenticated service. TUI and ACP use
-in-process host integration. Tools and sandbox execution sit to the left of
-the runtime, with model providers on the right and extension and review
-capabilities in the outer columns. Data and governance span the bottom. The dashed
-purple arrow represents reviewed knowledge returning to future turns.
+Read the overview from top to bottom. The highlighted **Agent Runtime**
+combines context, the agent loop and model access. The loop can respond
+directly or use tools and reconsider the results. Knowledge and persistence
+support the runtime across sessions. Security controls apply across layers.
 
-![Kyler Agent architecture](assets/agent-architecture.svg)
+![Kyler Agent architecture](assets/Kyler-agent-architecture.png)
 
-[Open the full-size SVG](assets/agent-architecture.svg). The SVG is editable and
-can be embedded in presentations or documentation.
+[Open the full-size architecture diagram](assets/Kyler-agent-architecture.png).
 
 ## Execution and integration flow
 
@@ -24,10 +23,15 @@ flowchart TB
         TUI[Terminal UI]
         CLI[CLI commands]
         IDE[Editor / IDE]
+        Channels[kyler-channel: workspace-bound queues]
     end
 
+    subgraph Host[kyler-gateway]
+        Threads[ThreadManager: operations and structured events]
+    end
     Web --> Proxy[Next.js server-side proxy]
     Proxy --> Server[kyler-server: HTTP / SSE]
+    Channels --> Server
     CLI --> Client[kyler-client: HTTP / SSE transport]
     Client --> Server
     IDE --> ACP[kyler-acp: official ACP Rust SDK / stdio]
@@ -39,7 +43,6 @@ flowchart TB
     Scheduler[kyler-scheduler: cron, time zones, leases and run snapshots] --> Server
 
     subgraph Core[kyler-core: one execution implementation]
-        Threads[ThreadManager: operations and structured events]
         subgraph Runtime[Agent Runtime: turn execution loop]
         Context[Context assembly: history, memory, skills and tool schemas]
         Model[Model adapter: streaming, thinking and usage]
@@ -47,6 +50,7 @@ flowchart TB
         Results[Call-ID results, output budgets and checkpoints]
         Children[Scoped child sessions and review tasks]
         Threads --> Context --> Model --> Dispatch --> Results
+        Model --> Answer[Assistant reply]
         Results --> Context
         Dispatch --> Children
         Children --> Threads
@@ -69,16 +73,17 @@ flowchart TB
     Policy -. constrains .-> MCP
 ```
 
-Web sessions enter through HTTP; TUI uses core directly; ACP uses a CLI-owned
-host bridge. The local `learning` CLI reviews memory and skill drafts directly,
+Web sessions enter through HTTP. TUI and the CLI-owned ACP bridge use the
+local ThreadManager. The local `learning` CLI reviews memory and skill drafts directly,
 without a model call. These adapters share execution logic but retain separate
 session-store namespaces. Server-side credentials stay outside browser payloads.
 
 ## Reviewed experience and self-evolution
 
-The current self-evolution mechanism is **experience capture and human-reviewed
-reuse**, implemented through Memory and Skills. It does not autonomously rewrite
-agent code or system prompts.
+Memory and skill drafts follow independent paths. The built-in
+`skill-distiller` skill uses `distill_skill` to inspect committed Rollout events
+and draft a reusable procedure with supporting sequence numbers. A person
+reviews the draft before publication. No memory entry is required.
 
 ```mermaid
 flowchart LR
@@ -172,7 +177,7 @@ partial arguments never execute; streaming early execution is not implemented.
 | --- | --- | --- |
 | Interfaces | Web chat, TUI, CLI, ACP editor integration | `web/`, `kyler-tui`, `kyler-cli`, `kyler-client`, `kyler-acp` |
 | Gateway | Issued API credentials, role and resource scopes, token lifecycle, and local audit | `kyler-gateway`, HTTP server adapter |
-| Model providers | Provider discovery, model catalog, reasoning preferences, Responses and Chat Completions adapters | `kyler-provider`, core model routing |
+| Model providers | Provider discovery, model catalog, reasoning preferences, Responses, Chat Completions, Anthropic Messages and Gemini adapters | `kyler-provider`, core model routing |
 | Runtime | Shared thread operations, streaming loop, cancellation, execution limits, model snapshots and thinking preferences | `kyler-core` |
 | Concurrency | Parallel/exclusive/wait scheduling, independent child sessions, bounded delegation and task review | `kyler-core` |
 | Tools | Focused reads/searches, patches with change statistics, commands, process input/poll/terminate, images and attachments | `kyler-core` |

@@ -29,7 +29,7 @@ Use it through Web, TUI, or CLI.
 
 ## Architecture
 
-![Kyler Agent system overview](docs/assets/agent-architecture.svg)
+![Kyler Agent system overview](docs/assets/Kyler-agent-architecture.png)
 
 ## Installation
 

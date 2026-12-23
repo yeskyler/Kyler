@@ -28,7 +28,7 @@ Kyler 是一个面向编码、研究与日常工作的 AI 助手。支持 Web、
 
 ## 架构
 
-![Kyler Agent 系统全景图](docs/assets/agent-architecture.svg)
+![Kyler Agent 系统全景图](docs/assets/Kyler-agent-architecture.png)
 
 ## 安装
 
