@@ -290,6 +290,28 @@ async fn fragmented_tool_arguments_events_usage_and_followup() {
         events.first(),
         Some(AgentStreamEvent::Started { .. })
     ));
+    use kyler_protocol::api::event::ExecutionProgress;
+    let phases = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentStreamEvent::ExecutionProgress { progress } => Some(*progress),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(phases.len(), 6);
+    for step in phases.chunks_exact(3) {
+        assert!(matches!(
+            step,
+            [
+                ExecutionProgress::PrepareTools,
+                ExecutionProgress::PrepareContext {
+                    tools: 1,
+                    skills: None
+                },
+                ExecutionProgress::RequestModel
+            ]
+        ));
+    }
     let start=events.iter().position(|e|matches!(e,AgentStreamEvent::ToolStarted{arguments,..} if arguments==&json!({"text":"\u{4f60}\u{597d}"}))).unwrap();
     let preparing = events.iter().position(|e| matches!(e, AgentStreamEvent::ToolCallDelta { call_id, name } if call_id == "call1" && name == "ec")).unwrap();
     let named = events.iter().position(|e| matches!(e, AgentStreamEvent::ToolCallDelta { call_id, name } if call_id == "call1" && name == "echo")).unwrap();
@@ -980,4 +1002,182 @@ async fn completed_request_throughput_is_scoped_and_survives_checkpoint_reload()
     assert_eq!(metrics.output_tokens, 2);
     assert!(metrics.elapsed_ms >= 25);
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn deepseek_preserves_one_assistant_response_with_progress_reasoning_and_calls() {
+    let response = vec![
+        chunk(json!({"reasoning_content":"Check both."}), Value::Null),
+        chunk(json!({"content":"Checking now."}), Value::Null),
+        chunk(
+            json!({"tool_calls":[
+                {"index":0,"id":"first","type":"function","function":{"name":"echo","arguments":"{\"text\":\"one\"}"}},
+                {"index":1,"id":"second","type":"function","function":{"name":"echo","arguments":"{\"text\":\"two\"}"}}
+            ]}),
+            Value::Null,
+        ),
+        chunk(json!({}), json!("tool_calls")),
+    ];
+    let truncated = vec![
+        chunk(
+            json!({"reasoning_content":"Discard this attempt."}),
+            json!("length"),
+        ),
+        usage(100, 8192),
+    ];
+    let (url, server) = fixture(vec![truncated, response, answer("Done")]).await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = kyler_config::AppConfig::default();
+    config.llm.base_url = url;
+    config.llm.adapter = kyler_config::AdapterKind::Deepseek;
+    config.llm.discover_models = false;
+    config.llm.model = "deepseek-flash".into();
+    config.llm.api_key = kyler_config::SecretString::new("fixture");
+    config.session.directory = directory.path().join("sessions");
+    config.skills.enabled = false;
+    let tools = ToolBox::from([(
+        "echo".into(),
+        Arc::new(Echo(Arc::new(AtomicUsize::new(0)))) as Arc<dyn Tool>,
+    )]);
+    let agent = Agent::from_config_with_tools(&config, Arc::new(tools))
+        .await
+        .unwrap();
+    let result = agent
+        .run_stream("Check both")
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(result.output, "Done");
+    let requests = server.await.unwrap();
+    let cuts = &result
+        .session
+        .current_execution()
+        .unwrap()
+        .output_truncations;
+    assert_eq!(cuts.len(), 1);
+    assert_eq!(cuts[0].output_tokens, 8192);
+    assert!(!cuts[0].has_text && !cuts[0].has_calls);
+    let messages = requests[2]["messages"].as_array().unwrap();
+    let assistants: Vec<_> = messages
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .collect();
+    assert_eq!(assistants.len(), 1);
+    assert_eq!(assistants[0]["content"], "Checking now.");
+    assert_eq!(assistants[0]["reasoning_content"], "Check both.");
+    assert_eq!(assistants[0]["tool_calls"].as_array().unwrap().len(), 2);
+    assert_eq!(messages[messages.len() - 2]["tool_call_id"], "first");
+    assert_eq!(messages.last().unwrap()["tool_call_id"], "second");
+}
+
+#[tokio::test]
+async fn output_limit_recovers_reasoning_then_discards_truncated_tool_batch() {
+    let first = vec![
+        chunk(json!({"reasoning_content":"Work"}), json!("length")),
+        usage(100, 8192),
+    ];
+    let second = vec![chunk(
+        json!({"tool_calls":[{"index":0,"id":"cut","type":"function","function":{"name":"echo","arguments":"{\"text\":"}}]}),
+        json!("length"),
+    )];
+    let (url, server) = fixture(vec![first, second, answer("Done")]).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let toolbox = ToolBox::from([(
+        "echo".into(),
+        Arc::new(Echo(calls.clone())) as Arc<dyn Tool>,
+    )]);
+    let result = agent(url, toolbox)
+        .run_stream("try")
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(result.output, "Done");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(result.session.usage.completion_tokens, 8194);
+    let requests = server.await.unwrap();
+    assert!(requests[1].to_string().contains("Recovery attempt 1"));
+    assert!(requests[2].to_string().contains("incomplete tool batch"));
+    assert!(
+        !requests[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["tool_calls"].is_array())
+    );
+}
+
+#[tokio::test]
+async fn output_limit_continues_partial_text_once() {
+    let (url, server) = fixture(vec![
+        vec![chunk(json!({"content":"Part "}), json!("length"))],
+        answer("two"),
+    ])
+    .await;
+    let result = agent(url, ToolBox::new())
+        .run_stream("try")
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(result.output, "Part two");
+    let requests = server.await.unwrap();
+    assert_eq!(
+        requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["content"] == "Part ")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn output_limit_stops_after_two_recoveries() {
+    let (url, server) = fixture(vec![vec![chunk(json!({}), json!("length"))]; 3]).await;
+    let outcome = agent(url, ToolBox::new())
+        .run_stream("try")
+        .await
+        .unwrap()
+        .finish_with_session()
+        .await
+        .unwrap();
+    let error = outcome.result.err().unwrap();
+    let public = kyler_core::models::error::ModelError::wrap(error).public_error();
+    assert_eq!(public.code, "model_output_limit_exceeded");
+    assert_eq!(server.await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn nonstream_length_does_not_dispatch_even_valid_looking_calls() {
+    use axum::{Json, Router, routing::post};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    async fn completion(Json(request): Json<Value>) -> Json<Value> {
+        let retry = request.to_string().contains("Recovery attempt 1");
+        let message = if retry {
+            json!({"role":"assistant","content":"Recovered"})
+        } else {
+            json!({"role":"assistant","tool_calls":[{"id":"cut","type":"function","function":{"name":"echo","arguments":"{\"text\":\"one\"}"}}]})
+        };
+        Json(
+            json!({"id":"fixture","object":"chat.completion","created":0,"model":"fixture","choices":[{"index":0,"message":message,"finish_reason":if retry {"stop"} else {"length"}}]}),
+        )
+    }
+    let app = Router::new().route("/v1/chat/completions", post(completion));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let toolbox = ToolBox::from([(
+        "echo".into(),
+        Arc::new(Echo(calls.clone())) as Arc<dyn Tool>,
+    )]);
+    let result = agent(url, toolbox).run("try").await.unwrap();
+    assert_eq!(result.output, "Recovered");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    server.abort();
 }

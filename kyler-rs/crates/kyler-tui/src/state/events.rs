@@ -17,7 +17,33 @@ impl State {
                 }
                 self.cursor = event.seq;
                 let queued = matches!(&event.payload, EventPayload::ToolQueued { .. });
+                use kyler_protocol::api::event::ExecutionProgress;
+                if matches!(
+                    &event.payload,
+                    EventPayload::TextDelta { .. }
+                        | EventPayload::ReasoningSummaryDelta { .. }
+                        | EventPayload::ToolCallDelta { .. }
+                        | EventPayload::ToolQueued { .. }
+                        | EventPayload::ToolStarted { .. }
+                        | EventPayload::ContextCompaction { .. }
+                ) {
+                    self.progress = None;
+                }
                 match event.payload {
+                    EventPayload::ExecutionProgress { progress } => {
+                        self.progress = Some(match progress {
+                            ExecutionProgress::PrepareTools => "Preparing tools".into(),
+                            ExecutionProgress::DiscoverSkills => "Loading skill catalog".into(),
+                            ExecutionProgress::PrepareContext { tools, skills } => match skills {
+                                Some(count) => format!(
+                                    "Preparing context · {tools} tools · {count} available skills"
+                                ),
+                                None => format!("Preparing context · {tools} tools"),
+                            },
+                            ExecutionProgress::Thinking => "Thinking".into(),
+                            ExecutionProgress::RequestModel => "Requesting model".into(),
+                        });
+                    }
                     EventPayload::SubagentUpdated { task } => self.subagent(task),
                     EventPayload::ToolCallDelta { name, .. }
                     | EventPayload::ToolQueued { name, .. }
@@ -57,7 +83,7 @@ impl State {
                             self.step = Some(step);
                         }
                     }
-                    EventPayload::ReasoningDelta { step, text } if !text.is_empty() => {
+                    EventPayload::ReasoningSummaryDelta { step, text } if !text.is_empty() => {
                         self.finish_assistant();
                         if self.step != Some(step) {
                             self.finish_reasoning();

@@ -118,10 +118,10 @@ impl RunManager {
             }
             _ => {}
         }
-        let reasoning = matches!(payload, EventPayload::ReasoningDelta { .. });
+        let reasoning = matches!(payload, EventPayload::ReasoningSummaryDelta { .. });
         match payload {
             EventPayload::TextDelta { step, text }
-            | EventPayload::ReasoningDelta { step, text } => {
+            | EventPayload::ReasoningSummaryDelta { step, text } => {
                 // Network retention and chunk limits remain independent of core backpressure.
                 let cap = (self.settings.event_buffer_max_bytes / 8).min(16384);
                 let mut rest = text.as_str();
@@ -129,7 +129,7 @@ impl RunManager {
                     let part = prefix(rest, cap);
                     rest = &rest[part.len()..];
                     entry.publish(if reasoning {
-                        EventPayload::ReasoningDelta { step, text: part }
+                        EventPayload::ReasoningSummaryDelta { step, text: part }
                     } else {
                         EventPayload::TextDelta { step, text: part }
                     });

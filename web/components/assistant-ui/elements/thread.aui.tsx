@@ -70,6 +70,7 @@ import {
 import {
   createContext,
   useContext,
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -215,6 +216,18 @@ const ThreadRoot: FC<{ autoFocus: boolean; composerBefore?: ReactNode }> = ({
   autoFocus,
   composerBefore,
 }) => {
+  const viewport = useRef<HTMLDivElement>(null);
+  const [readingSelection, setReadingSelection] = useState(false);
+  useEffect(() => {
+    const update = () => {
+      const selection = document.getSelection();
+      setReadingSelection(
+        !!selection && !selection.isCollapsed && !!viewport.current?.contains(selection.anchorNode),
+      );
+    };
+    document.addEventListener("selectionchange", update);
+    return () => document.removeEventListener("selectionchange", update);
+  }, []);
   const isNewChat = useAuiState(isNewChatView);
   const { Welcome = ThreadWelcome } = useContext(ThreadComponentsContext);
 
@@ -230,9 +243,10 @@ const ThreadRoot: FC<{ autoFocus: boolean; composerBefore?: ReactNode }> = ({
     >
       <ThreadPrimitive.Viewport
         turnAnchor="bottom"
-        autoScroll
+        ref={viewport}
+        autoScroll={!readingSelection}
         data-slot="aui_thread-viewport"
-        className="relative flex flex-1 flex-col overflow-x-auto overflow-y-scroll scroll-smooth"
+        className="relative flex flex-1 flex-col overflow-x-auto overflow-y-scroll scroll-auto"
       >
         <div
           className={cn(

@@ -1,5 +1,7 @@
 //! Per-execution model transport with Chat Completions and Responses decoding.
 use crate::WireProtocol;
+#[path = "inline_thinking.rs"]
+mod inline_thinking;
 use async_openai::{
     Client,
     config::{Config, OpenAIConfig},
@@ -7,6 +9,7 @@ use async_openai::{
     types::chat::{ChatCompletionStreamResponseDelta, CompletionUsage, FinishReason},
 };
 use futures::{StreamExt, stream::BoxStream};
+use inline_thinking::InlineThinking;
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
@@ -135,6 +138,9 @@ pub struct ModelChoice {
 pub struct ModelDelta {
     #[serde(flatten)]
     pub standard: ChatCompletionStreamResponseDelta,
+    // Set only by the Responses adapter. Untrusted JSON cannot assert visibility.
+    #[serde(skip)]
+    pub public_summary: Option<String>,
     pub reasoning_content: Option<String>,
     pub reasoning: Option<String>,
 }
@@ -148,12 +154,36 @@ pub async fn stream(
         None if client.protocol == WireProtocol::Responses => {
             crate::responses::stream(client, request).await
         }
-        None => Ok(client
-            .sdk
-            .chat()
-            .create_stream_byot::<_, ModelChunk>(request)
-            .await?
-            .boxed()),
+        None => {
+            let mut parser = InlineThinking::default();
+            Ok(client
+                .sdk
+                .chat()
+                .create_stream_byot::<_, ModelChunk>(request)
+                .await?
+                .map(move |result| {
+                    let mut chunk = result?;
+                    for choice in chunk.choices.iter_mut().filter(|c| c.index == 0) {
+                        let delta = &mut choice.delta;
+                        let (hidden, visible) = parser.split(
+                            delta.standard.content.take().unwrap_or_default(),
+                            choice.finish_reason.is_some(),
+                        );
+                        delta.standard.content = (!visible.is_empty()).then_some(visible);
+                        if !hidden.is_empty() {
+                            let mut reasoning = delta
+                                .reasoning_content
+                                .take()
+                                .or(delta.reasoning.take())
+                                .unwrap_or_default();
+                            reasoning.push_str(&hidden);
+                            delta.reasoning_content = Some(reasoning);
+                        }
+                    }
+                    Ok(chunk)
+                })
+                .boxed())
+        }
     }
 }
 pub async fn complete(client: &ModelSession, request: Value) -> Result<Value, OpenAIError> {
@@ -163,7 +193,22 @@ pub async fn complete(client: &ModelSession, request: Value) -> Result<Value, Op
         None if client.protocol == WireProtocol::Responses => {
             crate::responses::complete(client, request).await
         }
-        None => client.sdk.chat().create_byot(request).await,
+        None => {
+            let mut response: Value = client.sdk.chat().create_byot(request).await?;
+            if let Some(message) = response.pointer_mut("/choices/0/message")
+                && let Some(text) = message["content"].as_str()
+                && text.trim_start().starts_with("<think>")
+            {
+                let (hidden, visible) = InlineThinking::default().split(text.into(), true);
+                let previous = message["reasoning_content"]
+                    .as_str()
+                    .or(message["reasoning"].as_str())
+                    .unwrap_or_default();
+                message["reasoning_content"] = format!("{previous}{hidden}").into();
+                message["content"] = visible.into();
+            }
+            Ok(response)
+        }
     }
 }
 

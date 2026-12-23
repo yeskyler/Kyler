@@ -28,8 +28,15 @@ pub enum AgentStreamEvent {
         execution_id: String,
         session_id: String,
     },
+    ExecutionProgress {
+        progress: kyler_protocol::api::event::ExecutionProgress,
+    },
     StepStarted {
         step: u32,
+    },
+    ReasoningSummaryDelta {
+        step: u32,
+        text: String,
     },
     ReasoningDelta {
         step: u32,

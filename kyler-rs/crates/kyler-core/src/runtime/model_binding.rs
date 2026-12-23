@@ -149,7 +149,11 @@ impl Agent {
         if self.carries_reasoning()
             && self.reasoning_effort() != Some(kyler_protocol::api::models::ThinkingLevel::Off)
         {
-            crate::models::attach_reasoning(&mut value["messages"], session);
+            crate::models::attach_reasoning(
+                &mut value["messages"],
+                session,
+                adapter.0 == kyler_provider::AdapterKind::Deepseek,
+            );
         }
         Ok(value)
     }
@@ -185,7 +189,13 @@ impl Agent {
         if self.carries_reasoning()
             && self.reasoning_effort() != Some(kyler_protocol::api::models::ThinkingLevel::Off)
         {
-            crate::models::attach_reasoning(&mut value, session);
+            crate::models::attach_reasoning(
+                &mut value,
+                session,
+                self.model_snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.adapter.0 == kyler_provider::AdapterKind::Deepseek),
+            );
         }
         Ok(value)
     }

@@ -17,6 +17,43 @@ Backend and Web logs are stored at `~/.kyler/logs/server.log` and
 `~/.kyler/logs/web.log`. A custom configuration path changes the service-record and log
 base directory.
 
+## API quota and rate limits
+
+Check the provider code when a request fails, even if the response has HTTP
+status 429. Kyler does not automatically retry these billing errors.
+
+| Provider code | What to check |
+| --- | --- |
+| `insufficient_quota` | API balance, billing status and spending limits for the selected provider |
+| `credit_balance_exhausted` | Available credits for the account funding this API key |
+| `organization_spend_limit_exceeded` | Usage and spending limits for the API organization |
+
+After resolving the limit, retry the task or choose a model with available
+quota using `/model`. Temporary throttling such as `rate_limit_exceeded` remains
+eligible for retry before any output is emitted.
+
+## Model output limits and tool history
+
+When Chat Completions returns `finish_reason=length` or Responses reports
+`incomplete_details.reason=max_output_tokens`, Kyler can make up to two recovery
+requests per execution within the existing step budget. These requests count
+toward usage and may incur provider charges. The configured output limit stays
+in effect. Kyler asks for a smaller next step after reasoning alone, continues
+partial text, and discards the entire truncated tool batch before execution.
+A network disconnect or content filter alone does not trigger this recovery.
+
+If recovery runs out, `model_output_limit_exceeded` identifies the configured
+limit. Resume with a smaller deliverable or review the model profile's
+`output_tokens` and context capacity. The execution record's
+`output_truncations` lists affected steps, reported output counts (zero if
+unavailable), and whether text or calls were present.
+
+Before sending a Responses request, Kyler checks that tool calls and results
+are paired. A repeated historical call ID from a completed batch can be mapped
+to a fresh ID in the outgoing request. Stored history is unchanged. If a
+provider failure has no status or code, check transport and streaming details
+before assuming the request was rejected.
+
 ## Command or manifest not found
 
 If `kyler` is not on PATH after installation:

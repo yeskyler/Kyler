@@ -1,3 +1,4 @@
+import { bufferedEvents } from "./stream-buffer.ts";
 import { skillReferences } from "./composer-skills.ts";
 import { requestFailureMessage, type RequestFailure } from "./errors.ts";
 import { randomUuid } from "./random-uuid.ts";
@@ -11,7 +12,13 @@ import type {
   ChatModelRunResult,
   ThreadAssistantMessagePart,
 } from "@assistant-ui/react";
-import { readEvents, type Approval, type KylerEvent } from "./events.ts";
+import {
+  readEvents,
+  type Approval,
+  type KylerEvent,
+  type ContextRecord,
+  type Thought,
+} from "./events.ts";
 
 export class KylerApiError extends Error {
   readonly status: number;
@@ -230,6 +237,15 @@ export function chatAdapter(
           });
       recovery = undefined;
       let executionId: string | undefined;
+      let progress: KylerEvent["progress"];
+      let contexts: ContextRecord[] = [];
+      let thoughts: Thought[] = [];
+      const finishThought = (at = Date.now()) => {
+        const current = thoughts.at(-1);
+        if (current && current.finishedAt === undefined) {
+          thoughts = [...thoughts.slice(0, -1), { ...current, finishedAt: at }];
+        }
+      };
       let startedAt = Date.now();
       let finishedAt: number | undefined;
       let terminal = false;
@@ -266,17 +282,26 @@ export function chatAdapter(
         await api(`runs/${accepted.run_id}/cancel`, { method: "POST", body: "{}" });
       };
       const update = (): ChatModelRunResult => ({
-        content: content.map((part) => ({ ...part })),
+        // Parts are replaced on change. Retain stable references for completed work.
+        content: content.slice(),
         metadata: {
           custom: {
             ...(executionId ? { executionId } : {}),
-            kylerRun: { startedAt, finishedAt },
+            kylerRun: {
+              startedAt,
+              finishedAt,
+              ...(contexts.length ? { contexts } : {}),
+              ...(thoughts.length ? { thoughts } : {}),
+              ...(progress && !finishedAt ? { progress } : {}),
+            },
           },
         },
       });
       try {
         lifecycle?.onAdmitted?.(session);
-        const events = followRun(accepted.run_id, detailsSignal, lifecycle?.onReconnect);
+        const events = bufferedEvents(
+          followRun(accepted.run_id, detailsSignal, lifecycle?.onReconnect),
+        );
         closeEvents = () => events.return(undefined);
         let nextEvent: ReturnType<typeof events.next> | undefined;
         while (true) {
@@ -297,6 +322,69 @@ export function chatAdapter(
           if (ready.value.done) break;
           const event = ready.value.value;
           if (event.execution_id) executionId = event.execution_id;
+          // Legacy reasoning deltas have no visibility guarantee. Only use them as a clock signal.
+          const summary = event.type === "reasoning_summary_delta";
+          if (
+            summary ||
+            event.type === "reasoning_delta" ||
+            (event.type === "execution_progress" && event.progress?.operation === "thinking")
+          ) {
+            const current = thoughts.at(-1);
+            const text = summary ? (event.text ?? "") : "";
+            if (!current || current.finishedAt !== undefined) {
+              thoughts = [
+                ...thoughts,
+                {
+                  position: content.length,
+                  startedAt: event.timestamp_ms ?? Date.now(),
+                  summary: text,
+                },
+              ];
+            } else if (text) {
+              thoughts = [
+                ...thoughts.slice(0, -1),
+                { ...current, summary: current.summary + text },
+              ];
+            } else continue;
+            progress = { operation: "thinking" };
+            yield update();
+            continue;
+          }
+          if (event.type === "execution_progress" && event.progress) {
+            finishThought(event.timestamp_ms);
+            const at = event.timestamp_ms ?? Date.now();
+            if (event.progress.operation === "prepare_context") {
+              contexts = [
+                ...contexts,
+                { position: content.length, progress: event.progress, startedAt: at },
+              ];
+            } else if (event.progress.operation === "request_model") {
+              const current = contexts.at(-1);
+              if (current && current.finishedAt === undefined)
+                contexts = [...contexts.slice(0, -1), { ...current, finishedAt: at }];
+            }
+            progress = event.progress;
+            yield update();
+            continue;
+          }
+          if (
+            progress &&
+            [
+              "text_delta",
+              "step_started",
+              "tool_call_delta",
+              "tool_queued",
+              "tool_started",
+              "context_compaction",
+              "run_cancelled",
+              "run_completed",
+              "run_failed",
+              "replay_gap",
+            ].includes(event.type)
+          ) {
+            finishThought(event.timestamp_ms);
+            progress = undefined;
+          }
           if (event.type === "run_started") {
             startedAt = event.timestamp_ms ?? startedAt;
             yield update();
@@ -308,15 +396,6 @@ export function chatAdapter(
             yield update();
           } else if (event.type === "step_started") {
             batch = event.step;
-            yield update();
-          } else if (event.type === "reasoning_delta") {
-            const text = event.text ?? "";
-            if (!text) continue;
-            const tail = content.at(-1);
-            if (tail?.type === "reasoning" && event.step === step)
-              content[content.length - 1] = { ...tail, text: tail.text + text };
-            else content.push({ type: "reasoning", text });
-            step = event.step;
             yield update();
           } else if (event.type === "text_delta") {
             batch = event.step ?? batch;
@@ -486,7 +565,7 @@ export function chatAdapter(
                   signal: abortSignal,
                 }).catch(() => null)
               : null;
-            const output = event.output_truncated ? (complete?.output ?? undefined) : event.output;
+            let output = event.output_truncated ? (complete?.output ?? undefined) : event.output;
             if (!responded && output?.trim()) {
               lifecycle?.onResponse?.(session);
               responded = true;
@@ -494,6 +573,21 @@ export function chatAdapter(
             if (replayGap && output?.trim()) {
               for (let index = content.length - 1; index >= 0; index--)
                 if (content[index].type === "text") content.splice(index, 1);
+            }
+            // A length continuation can span several model steps. The final
+            // snapshot includes the entire prefix, already visible in the timeline.
+            if (output && content.at(-1)?.type === "text") {
+              let prefix = "";
+              for (let i = content.length - 1; i >= 0; i--) {
+                const part = content[i];
+                if (part.type === "tool-call") break;
+                if (part.type !== "text") continue;
+                prefix = part.text + prefix;
+                if (prefix.length >= output.length) {
+                  if (prefix === output) output = undefined;
+                  break;
+                }
+              }
             }
             const tail = content.at(-1);
             if (output?.trim()) {
@@ -513,7 +607,6 @@ export function chatAdapter(
             finishedAt = event.timestamp_ms ?? Date.now();
             terminal = true;
             settleTools(false);
-            yield update();
             throw new Error(requestFailureMessage(event.error));
           } else if (event.type === "run_cancelled") {
             finishedAt = event.timestamp_ms ?? Date.now();
@@ -524,6 +617,8 @@ export function chatAdapter(
           }
         }
       } catch (error) {
+        finishThought();
+        progress = undefined;
         settleCompactions(content, abortSignal.aborted ? "cancelled" : "interrupted");
         yield update();
         throw error;

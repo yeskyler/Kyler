@@ -1601,3 +1601,122 @@ test("parallel tool completion updates only its matching call", async (t) => {
   }
   assert.equal(observedOutOfOrder, true);
 });
+
+test("live preparation stays out of message content and clears on first output", async (t) => {
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path.endsWith("/runs")) return Response.json({ run_id: "phase-run" });
+    return stream([
+      { seq: 1, type: "execution_progress", progress: { operation: "discover_skills" } },
+      { seq: 2, type: "step_started", step: 1 },
+      {
+        seq: 3,
+        timestamp_ms: 1000,
+        type: "execution_progress",
+        progress: { operation: "prepare_context", tools: 5, skills: 12 },
+      },
+      {
+        seq: 4,
+        timestamp_ms: 1300,
+        type: "execution_progress",
+        progress: { operation: "request_model" },
+      },
+      { seq: 5, type: "text_delta", step: 1, text: "Checking" },
+      { seq: 6, type: "tool_started", call_id: "a", name: "read_file" },
+      { seq: 7, type: "tool_finished", call_id: "a", status: "success" },
+      { seq: 8, type: "execution_progress", progress: { operation: "request_model" } },
+      { seq: 9, type: "text_delta", step: 2, text: "Done" },
+      { seq: 10, type: "run_completed", output: "Done" },
+    ]);
+  });
+  const updates: ChatModelRunResult[] = [];
+  for await (const update of chatAdapter("session", () => {}).run({
+    messages: [{ role: "user", content: [{ type: "text", text: "Inspect" }], attachments: [] }],
+    abortSignal: new AbortController().signal,
+  } as never) as AsyncGenerator<ChatModelRunResult>)
+    updates.push(update);
+  const phase = (update: ChatModelRunResult) =>
+    (update.metadata?.custom?.kylerRun as { progress?: { operation: string } })?.progress;
+  assert.ok(updates.some((update) => phase(update)?.operation === "discover_skills"));
+  assert.ok(
+    updates.some(
+      (update) => phase(update)?.operation === "request_model" && update.content?.length === 2,
+    ),
+  );
+  assert.ok(
+    updates.some(
+      (update) => phase(update)?.operation === "prepare_context" && !update.content?.length,
+    ),
+  );
+  assert.equal(phase(updates.at(-1)!), undefined);
+  const timing = updates.at(-1)?.metadata?.custom?.kylerRun as { contexts: unknown[] } | undefined;
+  assert.deepEqual(timing?.contexts, [
+    {
+      position: 0,
+      startedAt: 1000,
+      finishedAt: 1300,
+      progress: { operation: "prepare_context", tools: 5, skills: 12 },
+    },
+  ]);
+  assert.deepEqual(
+    updates.at(-1)?.content?.map((part) => (part.type === "text" ? part.text : part.type)),
+    ["Checking", "tool-call", "Done"],
+  );
+});
+
+test("a completed continuation does not repeat earlier streamed paragraphs", async (t) => {
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path.endsWith("/runs")) return Response.json({ run_id: "continuation" });
+    return stream([
+      { seq: 1, type: "text_delta", step: 1, text: "First " },
+      { seq: 2, type: "text_delta", step: 2, text: "second" },
+      { seq: 3, type: "run_completed", output: "First second" },
+    ]);
+  });
+  const updates: ChatModelRunResult[] = [];
+  for await (const update of chatAdapter("session", () => {}).run({
+    messages: [{ role: "user", content: [{ type: "text", text: "Go" }], attachments: [] }],
+    abortSignal: new AbortController().signal,
+  } as never) as AsyncGenerator<ChatModelRunResult>)
+    updates.push(update);
+  assert.deepEqual(updates.at(-1)?.content, [
+    { type: "text", text: "First " },
+    { type: "text", text: "second" },
+  ]);
+});
+
+test("private deltas only start a clock and multiple rounds keep public summaries out of the answer", async (t) => {
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path.endsWith("/runs")) return Response.json({ run_id: "thinking" });
+    return stream([
+      { seq: 1, type: "reasoning_delta", text: "private detail", step: 1, timestamp_ms: 1000 },
+      { seq: 2, type: "text_delta", text: "Checking", step: 1, timestamp_ms: 3000 },
+      {
+        seq: 3,
+        type: "execution_progress",
+        progress: { operation: "thinking" },
+        timestamp_ms: 4000,
+      },
+      { seq: 4, type: "reasoning_summary_delta", text: "Public ", step: 2, timestamp_ms: 4100 },
+      { seq: 5, type: "reasoning_summary_delta", text: "summary", step: 2, timestamp_ms: 4200 },
+      { seq: 6, type: "text_delta", text: "Done", step: 2, timestamp_ms: 6000 },
+      { seq: 7, type: "run_completed", output: "Done", timestamp_ms: 6500 },
+    ]);
+  });
+  const updates: ChatModelRunResult[] = [];
+  for await (const update of chatAdapter("session", () => {}).run({
+    messages: [{ role: "user", content: [{ type: "text", text: "Inspect" }], attachments: [] }],
+    abortSignal: new AbortController().signal,
+  } as never) as AsyncGenerator<ChatModelRunResult>)
+    updates.push(update);
+  assert.doesNotMatch(JSON.stringify(updates), /private detail/);
+  const final = updates.at(-1)!;
+  assert.deepEqual(final.content, [
+    { type: "text", text: "Checking" },
+    { type: "text", text: "Done" },
+  ]);
+  const timing = final.metadata?.custom?.kylerRun as { thoughts: unknown[] } | undefined;
+  assert.deepEqual(timing?.thoughts, [
+    { position: 0, startedAt: 1000, finishedAt: 3000, summary: "" },
+    { position: 1, startedAt: 4000, finishedAt: 6000, summary: "Public summary" },
+  ]);
+});

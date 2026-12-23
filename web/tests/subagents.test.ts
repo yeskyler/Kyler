@@ -3,7 +3,7 @@ import test from "node:test";
 import type { ChatModelRunResult, ThreadAssistantMessagePart } from "@assistant-ui/react";
 import { chatAdapter } from "../lib/kyler/client.ts";
 import { historyMessages, type HistoryEvent } from "../lib/kyler/history.ts";
-import { executionSections, partitionAssistantParts } from "../lib/kyler/assistant-display.ts";
+import { groupProcessParts, partitionAssistantParts } from "../lib/kyler/assistant-display.ts";
 import type { SubagentPresentation } from "../lib/kyler/subagents.ts";
 
 const atlas = {
@@ -81,7 +81,7 @@ test("history renders child tasks independently of the categorized tool tree", (
     parts.map((part) => part.type),
     ["data", "text"],
   );
-  assert.deepEqual(executionSections(parts, partitionAssistantParts(parts).process), [
+  assert.deepEqual(groupProcessParts(parts, partitionAssistantParts(parts).process), [
     { kind: "subagent", indices: [0] },
   ]);
 });

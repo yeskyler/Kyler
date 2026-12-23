@@ -33,6 +33,9 @@ pub enum HistoryContent {
     ContextCompaction {
         compaction: super::compaction::CompactionInfo,
     },
+    ReasoningSummary {
+        text: String,
+    },
     Reasoning {
         text: String,
     },

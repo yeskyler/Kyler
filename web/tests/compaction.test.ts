@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ThreadAssistantMessagePart, ChatModelRunResult } from "@assistant-ui/react";
 import { upsertCompaction, settleCompactions, type Compaction } from "../lib/kyler/compaction.ts";
-import { executionSections, partitionAssistantParts } from "../lib/kyler/assistant-display.ts";
+import { groupProcessParts, partitionAssistantParts } from "../lib/kyler/assistant-display.ts";
 import { historyMessages, type HistoryEvent } from "../lib/kyler/history.ts";
 import { chatAdapter } from "../lib/kyler/client.ts";
 
@@ -17,8 +17,8 @@ test("compaction updates in place and remains outside collapsed process sections
   assert.equal(parts[1].type === "data" && parts[1].data.status, "completed");
   const { process, answer } = partitionAssistantParts(parts);
   assert.deepEqual(answer, [2]);
-  assert.deepEqual(executionSections(parts, process), [
-    { kind: "details", indices: [0] },
+  assert.deepEqual(groupProcessParts(parts, process), [
+    { kind: "content", indices: [0] },
     { kind: "compaction", indices: [1] },
   ]);
   upsertCompaction(parts, { ...record, id: "c2" });

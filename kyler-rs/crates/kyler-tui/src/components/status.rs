@@ -57,8 +57,9 @@ pub fn working(state: &State) -> String {
         .map(|start| start.elapsed())
         .unwrap_or_default();
     format!(
-        "{} working · {}",
+        "{} {} · {}",
         FRAMES[(elapsed.as_millis() / 100 % 10) as usize],
+        state.progress.as_deref().unwrap_or("working"),
         duration(elapsed.as_secs())
     )
 }

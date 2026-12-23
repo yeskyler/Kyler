@@ -639,3 +639,40 @@ fn parallel_tools_finish_out_of_order_without_changing_sibling_status() {
         .collect();
     assert_eq!(statuses, [("a", "running"), ("b", "success")]);
 }
+
+#[test]
+fn context_progress_is_transient_and_replay_safe() {
+    use kyler_protocol::api::event::ExecutionProgress;
+    let mut state = ready();
+    state.run = Some("run".into());
+    state.phase = Phase::Running;
+    let before = state.entries.len();
+    server(
+        &mut state,
+        1,
+        EventPayload::ExecutionProgress {
+            progress: ExecutionProgress::PrepareContext {
+                tools: 4,
+                skills: Some(12),
+            },
+        },
+    );
+    assert!(status::working(&state).contains("Preparing context · 4 tools · 12 available skills"));
+    assert_eq!(state.entries.len(), before);
+    server(
+        &mut state,
+        2,
+        EventPayload::TextDelta {
+            step: 1,
+            text: "Hello".into(),
+        },
+    );
+    server(
+        &mut state,
+        1,
+        EventPayload::ExecutionProgress {
+            progress: ExecutionProgress::RequestModel,
+        },
+    );
+    assert!(state.progress.is_none());
+}

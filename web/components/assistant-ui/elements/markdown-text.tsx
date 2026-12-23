@@ -37,6 +37,8 @@ const useShallowStable = <T extends Record<string, unknown> | undefined>(value: 
   return ref.current;
 };
 
+const remarkPlugins = [remarkGfm];
+
 const MarkdownTextImpl: FC<MarkdownTextProps> = ({ components, componentsByLanguage }) => {
   const stableComponents = useShallowStable(components);
   const stableComponentsByLanguage = useShallowStable(componentsByLanguage);
@@ -50,7 +52,8 @@ const MarkdownTextImpl: FC<MarkdownTextProps> = ({ components, componentsByLangu
 
   return (
     <MarkdownTextPrimitive
-      remarkPlugins={[remarkGfm]}
+      remarkPlugins={remarkPlugins}
+      smooth={false}
       className="aui-md"
       components={markdownComponents}
       componentsByLanguage={stableComponentsByLanguage}

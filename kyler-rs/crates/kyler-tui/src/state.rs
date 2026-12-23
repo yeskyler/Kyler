@@ -163,6 +163,7 @@ pub struct State {
     pub cancel_deadline: Option<Instant>,
     pub assistant: Option<usize>,
     pub reasoning: Option<usize>,
+    pub progress: Option<String>,
     pub step: Option<u32>,
     pub follow: bool,
     pub scroll: usize,
@@ -243,6 +244,7 @@ impl State {
             cancel_deadline: None,
             assistant: None,
             reasoning: None,
+            progress: None,
             step: None,
             follow: true,
             scroll: 0,
@@ -518,7 +520,7 @@ impl State {
                     | HistoryContent::ToolResult { name, .. }
                         if kyler_protocol::api::history::is_subagent_control_tool(&name) => {}
                     HistoryContent::ContextCompaction { compaction } => self.compaction(compaction),
-                    HistoryContent::Reasoning { text } if !text.trim().is_empty() => {
+                    HistoryContent::ReasoningSummary { text } if !text.trim().is_empty() => {
                         self.entries
                             .push(Entry::Reasoning(ReasoningCell::complete(text)));
                     }
@@ -671,6 +673,7 @@ impl State {
         crate::questions::history(self);
         self.transcript_version += 1;
         self.assistant = None;
+        self.progress = None;
         self.step = None;
         self.phase = Phase::Ready;
         self.dirty = true;
@@ -731,6 +734,7 @@ impl State {
         self.run = None;
         self.cursor = 0;
         self.assistant = None;
+        self.progress = None;
         self.step = None;
         self.cancel_requested = false;
         self.cancel_deadline = None;

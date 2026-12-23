@@ -36,7 +36,7 @@ fn think(state: &mut State, seq: u64, step: u32, text: &str) {
     server(
         state,
         seq,
-        EventPayload::ReasoningDelta {
+        EventPayload::ReasoningSummaryDelta {
             step,
             text: text.into(),
         },
@@ -153,7 +153,7 @@ fn restored_reasoning_is_collapsed_without_inventing_a_duration() {
             id: "event".into(),
             execution_id: "execution".into(),
             timestamp_ms: 0,
-            content: vec![HistoryContent::Reasoning {
+            content: vec![HistoryContent::ReasoningSummary {
                 text: "saved reasoning".into(),
             }],
         }],

@@ -33,12 +33,18 @@ pub(crate) fn default_reasoning_effort(
 }
 /// Only current-turn tool continuations carry provider reasoning back to the model.
 /// Earlier turns and summaries remain reasoning-free.
-pub(crate) fn attach_reasoning(messages: &mut serde_json::Value, session: &crate::Session) {
+pub(crate) fn attach_reasoning(
+    messages: &mut serde_json::Value,
+    session: &crate::Session,
+    deepseek: bool,
+) {
     use crate::context::ContentItem;
     let Some(execution) = session.execution.as_ref() else {
         return;
     };
     let mut reasoning = String::new();
+    let mut preambles = std::collections::HashMap::new();
+    let mut preamble = None;
     let mut by_call = std::collections::HashMap::new();
     for event in session
         .events
@@ -49,18 +55,53 @@ pub(crate) fn attach_reasoning(messages: &mut serde_json::Value, session: &crate
         for part in &event.content {
             match part {
                 ContentItem::Reasoning { text } => reasoning.push_str(text),
+                ContentItem::Message {
+                    role: crate::context::Role::Assistant,
+                    content,
+                } => preamble = Some(content.as_str()),
                 ContentItem::ToolCall { tool_call_id, .. } => {
+                    if let Some(text) = preamble {
+                        preambles.insert(tool_call_id.as_str(), text);
+                    }
                     by_call.insert(tool_call_id.as_str(), reasoning.clone());
                     called = true;
                 }
                 _ => {}
             }
         }
-        if called {
+        if called
+            || execution
+                .output_truncations
+                .iter()
+                .any(|cut| cut.last_event_id.as_deref() == Some(event.id.as_str()))
+        {
+            preamble = None;
             reasoning.clear();
         }
     }
     if let Some(messages) = messages.as_array_mut() {
+        // Kyler records progress and calls as separate UI events. Restore the
+        // single assistant response on DeepSeek's wire without changing history.
+        if deepseek {
+            for i in (1..messages.len()).rev() {
+                let Some(id) = messages[i]["tool_calls"][0]["id"].as_str() else {
+                    continue;
+                };
+                let Some(&text) = preambles.get(id) else {
+                    continue;
+                };
+                let previous = &messages[i - 1];
+                if messages[i]["role"] == "assistant"
+                    && messages[i]["content"].is_null()
+                    && previous["role"] == "assistant"
+                    && previous["tool_calls"].is_null()
+                    && previous["content"].as_str() == Some(text)
+                {
+                    messages[i]["content"] = text.into();
+                    messages.remove(i - 1);
+                }
+            }
+        }
         for message in messages {
             if message["role"] != "assistant" {
                 continue;

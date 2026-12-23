@@ -132,3 +132,34 @@ async fn gemini_stream_replays_the_original_signed_call_and_result() {
     assert_eq!(reply["choices"][0]["message"]["content"], "Done");
     task.abort();
 }
+
+#[tokio::test]
+async fn responses_output_limit_preserves_usage_in_both_modes() {
+    use axum::response::IntoResponse;
+    let (host,server)=fixture(Router::new().route("/v1/responses",post(|Json(body):Json<Value>| async move {
+        let response=json!({"id":"test","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
+            "output":[],"usage":{"input_tokens":100,"output_tokens":8192,"total_tokens":8292}});
+        if body["stream"] == true {
+            return sse(&[json!({"type":"response.incomplete","response":response})]).into_response();
+        }
+        Json(response).into_response()
+    }))).await;
+    let model = ModelSession::new(
+        transport::client(&format!("{host}/v1"), "fixture"),
+        WireProtocol::Responses,
+    );
+    let full = transport::complete(&model, initial()).await.unwrap();
+    assert_eq!(full["choices"][0]["finish_reason"], "length");
+    assert_eq!(full["usage"]["completion_tokens"], 8192);
+    let mut request = initial();
+    request["stream"] = json!(true);
+    let mut stream = transport::stream(&model, request).await.unwrap();
+    let chunk = stream.next().await.unwrap().unwrap();
+    assert_eq!(chunk.usage.unwrap().completion_tokens, 8192);
+    assert_eq!(
+        serde_json::to_value(&chunk.choices[0].finish_reason).unwrap(),
+        "length"
+    );
+    assert!(stream.next().await.is_none());
+    server.abort();
+}

@@ -6,6 +6,7 @@ import type {
   CompleteAttachment,
 } from "@assistant-ui/react";
 import { api, KylerApiError } from "./client.ts";
+import type { Thought } from "./events.ts";
 import type { AttachmentInfo } from "./types.ts";
 
 type Json = null | string | number | boolean | Json[] | { [key: string]: Json };
@@ -21,7 +22,7 @@ export type HistoryContent =
   | { type: "subagent"; task: SubagentPresentation }
   | { type: "context_compaction"; compaction: Compaction }
   | { type: "message"; role: string; text: string }
-  | { type: "reasoning"; text: string }
+  | { type: "reasoning" | "reasoning_summary"; text: string }
   | { type: "attachment"; attachment: AttachmentInfo }
   | { type: "image"; name: string }
   | {
@@ -92,11 +93,17 @@ export function historyMessages(
   const messages: ThreadMessageLike[] = [];
   const runs = new Map(executions.map((execution) => [execution.execution_id, execution]));
   const calls = new Map<string, { content: ThreadAssistantMessagePart[]; index: number }>();
-  let assistant: { execution: string; content: ThreadAssistantMessagePart[] } | undefined;
+  let assistant:
+    | { execution: string; content: ThreadAssistantMessagePart[]; run: { thoughts?: Thought[] } }
+    | undefined;
   const ensureAssistant = (event: HistoryEvent) => {
     if (assistant?.execution === event.execution_id) return assistant.content;
     const execution = runs.get(event.execution_id);
     const content: ThreadAssistantMessagePart[] = [];
+    const run: { startedAt?: number; finishedAt?: number; thoughts?: Thought[] } = {
+      startedAt: execution?.started_at,
+      finishedAt: execution?.finished_at ?? undefined,
+    };
     messages.push({
       id: `assistant-${event.execution_id}-${event.id}`,
       role: "assistant",
@@ -113,14 +120,11 @@ export function historyMessages(
         custom: {
           executionId: event.execution_id,
           historyStatus: execution?.status ?? "unknown",
-          kylerRun: {
-            startedAt: execution?.started_at,
-            finishedAt: execution?.finished_at ?? undefined,
-          },
+          kylerRun: run,
         },
       },
     });
-    assistant = { execution: event.execution_id, content };
+    assistant = { execution: event.execution_id, content, run };
     return content;
   };
   for (const event of events) {
@@ -172,8 +176,14 @@ export function historyMessages(
         continue;
       if (item.type === "context_compaction")
         upsertCompaction(ensureAssistant(event), item.compaction);
-      if (item.type === "reasoning" && item.text.trim())
-        ensureAssistant(event).push({ type: "reasoning", text: item.text });
+      if (item.type === "reasoning_summary" && item.text.trim()) {
+        ensureAssistant(event);
+        if (assistant)
+          (assistant.run.thoughts ??= []).push({
+            position: assistant.content.length,
+            summary: item.text,
+          });
+      }
       if (item.type === "message" && item.role === "assistant")
         ensureAssistant(event).push({ type: "text", text: item.text });
       if (item.type === "tool_call") {

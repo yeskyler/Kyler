@@ -1017,7 +1017,7 @@ async fn permission_changes_refresh_mcp_discovery_and_revoke_old_step_authorizat
         });
     assert!(
         !runtime
-            .tool_snapshot(&id)
+            .tool_snapshot(&id, None)
             .await
             .unwrap()
             .toolbox
@@ -1031,7 +1031,7 @@ async fn permission_changes_refresh_mcp_discovery_and_revoke_old_step_authorizat
             revision: "full".into(),
         },
     );
-    let full_step = runtime.tool_snapshot(&id).await.unwrap();
+    let full_step = runtime.tool_snapshot(&id, None).await.unwrap();
     assert!(full_step.toolbox.contains_key("mcp__fixture__echo"));
     full_step
         .authorize_tool(
@@ -1052,7 +1052,7 @@ async fn permission_changes_refresh_mcp_discovery_and_revoke_old_step_authorizat
     );
     assert!(
         !runtime
-            .tool_snapshot(&id)
+            .tool_snapshot(&id, None)
             .await
             .unwrap()
             .toolbox

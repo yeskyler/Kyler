@@ -56,6 +56,8 @@ pub enum ContentItem {
     Image { image: UserImage },
     #[serde(rename = "reasoning")]
     Reasoning { text: String },
+    #[serde(rename = "reasoning_summary")]
+    ReasoningSummary { text: String },
     #[serde(rename = "message")]
     Message { role: Role, content: String },
 
@@ -107,7 +109,9 @@ impl Event {
                 .filter(|item| {
                     !matches!(
                         item,
-                        ContentItem::Reasoning { .. } | ContentItem::ContextCompaction { .. }
+                        ContentItem::Reasoning { .. }
+                            | ContentItem::ReasoningSummary { .. }
+                            | ContentItem::ContextCompaction { .. }
                     )
                 })
                 .map(|item| match item {

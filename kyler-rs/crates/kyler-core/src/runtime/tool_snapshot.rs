@@ -15,7 +15,11 @@ use anyhow::Result;
 use kyler_protocol::api::permissions::PermissionMode;
 
 impl Agent {
-    pub(super) async fn tool_snapshot(&self, session: &str) -> Result<Self> {
+    pub(super) async fn tool_snapshot(
+        &self,
+        session: &str,
+        stream: Option<&super::events::StreamControl>,
+    ) -> Result<Self> {
         let mut agent = self.clone();
         if self.prompt_role == kyler_protocol::prompts::PromptRole::Memory {
             anyhow::ensure!(
@@ -77,6 +81,13 @@ impl Agent {
                 .environment
                 .as_ref()
                 .map(|e| e.session_environment().cwd.as_path());
+            if let Some(stream) = stream {
+                stream
+                    .emit(super::events::AgentStreamEvent::ExecutionProgress {
+                        progress: kyler_protocol::api::event::ExecutionProgress::DiscoverSkills,
+                    })
+                    .await?;
+            }
             let snapshot = Arc::new(manager.snapshot(workspace).await?);
             self.observe(super::observation::RuntimeObservation::SkillSnapshot {
                 elapsed: started.elapsed(),

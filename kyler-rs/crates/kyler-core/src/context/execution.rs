@@ -21,6 +21,18 @@ pub enum ExecutionStatus {
     Cancelled,
 }
 
+/// Safe recovery metadata. A boundary prevents carrying discarded reasoning
+/// into a later tool continuation within the same execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutputTruncation {
+    pub step: u32,
+    pub limit: u32,
+    pub output_tokens: u32,
+    pub has_text: bool,
+    pub has_calls: bool,
+    pub last_event_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -38,6 +50,8 @@ pub struct ExecutionContext {
     pub model_snapshot: Option<ModelInfo>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub tool_presentations: HashMap<String, ToolPresentation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_truncations: Vec<OutputTruncation>,
     pub current_step: u32,
     pub plan: Option<ExecutionPlan>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -63,6 +77,7 @@ impl ExecutionContext {
             model: None,
             model_snapshot: None,
             tool_presentations: HashMap::new(),
+            output_truncations: Vec::new(),
             current_step: 0,
             plan: None,
             deliverables: Vec::new(),

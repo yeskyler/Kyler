@@ -210,3 +210,39 @@
     background-color: color-mix(in oklab, var(--foreground) 16%, var(--background));
   }
 }
+
+@keyframes kyler-block-in {
+  from {
+    opacity: 0.65;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .kyler-answer[data-streaming="true"] .aui-md > * {
+    animation: kyler-block-in 120ms ease-out;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aui-md[data-status="running"]::after,
+  .aui-md[data-status="running"] *::after {
+    animation: none;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .kyler-activity-label {
+    animation: kyler-activity-in 150ms ease-out;
+  }
+  @keyframes kyler-activity-in {
+    from {
+      opacity: 0.45;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+}

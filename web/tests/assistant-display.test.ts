@@ -2,14 +2,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ThreadAssistantMessagePart } from "@assistant-ui/react";
 import {
+  executionBar,
   latestDisplayPlan,
   activeDisplayPlan,
   isVisibleMessagePart,
   partitionAssistantParts,
   formatRunDuration,
   groupProcessParts,
-  groupToolCategories,
-  activityCategory,
+  liveTools,
+  toolLabel,
+  runningActivity,
 } from "../lib/kyler/assistant-display.ts";
 
 const text = (value: string): ThreadAssistantMessagePart => ({ type: "text", text: value });
@@ -21,7 +23,7 @@ const tool: ThreadAssistantMessagePart = {
   argsText: "{}",
 };
 
-test("work stays chronological and only the final answer remains outside the disclosure", () => {
+test("the final response is distinct from earlier timeline content", () => {
   assert.deepEqual(
     partitionAssistantParts([
       text("Inspecting files"),
@@ -77,26 +79,38 @@ test("continuous tool trees span model steps without crossing commentary", () =>
   ]);
 });
 
-test("missing batch metadata does not duplicate continuous tool category trees", () => {
+test("missing batch metadata does not duplicate continuous calls", () => {
   assert.deepEqual(
     groupProcessParts([tool, tool], [0, 1]).map((row) => row.indices),
     [[0, 1]],
   );
 });
 
-test("parallel category branches merge repeated categories and retain per-category call order", () => {
-  const call = (activity: string): ThreadAssistantMessagePart => ({
+test("parallel tools keep event order and skip finished, queued and cancelled calls", () => {
+  const parts = ["running", "queued", "running", "cancelled", "running"].map((state, i) => ({
     ...tool,
-    providerMetadata: { kyler: { batch: 1, activity } },
-  });
-  const parts = [call("explore"), call("explore"), call("edit"), call("explore"), call("unknown")];
-  assert.deepEqual(groupToolCategories(parts, [0, 1, 2, 3, 4]), [
-    { category: "Explore", indices: [0, 1, 3] },
-    { category: "Edit", indices: [2] },
-    { category: "Tool", indices: [4] },
-  ]);
-  assert.equal(activityCategory(undefined), "Tool");
-  assert.equal(activityCategory("execute"), "Execute");
+    toolCallId: String(i),
+    toolName: i === 2 ? "apply_patch" : "read_file",
+    providerMetadata: { kyler: { state, summary: "file" + i } },
+  }));
+  assert.deepEqual(
+    liveTools([...parts, { ...parts[0], result: "ok" }, { ...parts[0], isError: true }]).active,
+    [
+      { id: "0", label: "read_file · file0" },
+      { id: "2", label: "apply_patch" },
+      { id: "4", label: "read_file · file4" },
+    ],
+  );
+  assert.equal(runningActivity(parts), "Running 3 tools");
+});
+
+test("tool labels use projected targets and omit sensitive command arguments", () => {
+  assert.equal(toolLabel("load_skill", null, "Skill · pptx"), "load_skill · pptx");
+  assert.equal(toolLabel("list_issues", null, "MCP · github"), "MCP · github · list_issues");
+  assert.equal(toolLabel("unknown", "private", null), "unknown");
+  assert.equal(toolLabel("run_command", "npm", null), "run_command · npm");
+  assert.equal(toolLabel("run_command", "curl --token private", null), "run_command");
+  assert.equal(toolLabel("read_file", "docs/file.md?key=value", null), "read_file · docs/file.md");
 });
 
 test("plan popup uses the latest successful structured plan and ignores pending or failed replacements", () => {
@@ -233,4 +247,90 @@ test("composer plan follows only the active turn and disappears on completion or
     status: index === 0 ? "completed" : "in_progress",
   }));
   assert.deepEqual(activeDisplayPlan([...messages, planMessage(updated)], true)?.steps, updated);
+});
+
+test("live status reflects active tools, approval, and reasoning", () => {
+  const active = { ...tool, providerMetadata: { kyler: { state: "running" } } };
+  assert.equal(runningActivity([active]), "Running read_file");
+  assert.equal(
+    runningActivity([active, { ...tool, providerMetadata: { kyler: { state: "approval" } } }]),
+    "Waiting for approval",
+  );
+  assert.equal(runningActivity([{ type: "reasoning", text: "..." }]), "Thinking");
+  assert.equal(runningActivity([text("Hello")]), "Writing");
+  assert.equal(runningActivity([{ ...active, result: "Done" }]), "Working");
+});
+
+test("one bar follows the actual tool, thinking and writing phases without losing the body", () => {
+  const live = { running: true };
+  const active = {
+    ...tool,
+    providerMetadata: { kyler: { state: "running", summary: "README.md" } },
+  };
+  const done = { ...active, result: "ok" };
+  const thinking = {
+    progress: { operation: "thinking" as const },
+    thoughts: [{ position: 2, startedAt: 2000, summary: "Reviewing" }],
+  };
+  assert.equal(executionBar([text("First"), active], thinking, live).label, "Reading README.md");
+  const bar = executionBar([text("First"), done], thinking, live);
+  assert.equal(bar.label, "Thinking");
+  assert.equal(bar.count, 1);
+  const parts = [text("First"), done, text("Last")];
+  assert.equal(executionBar(parts, {}, live).label, "Writing");
+  const final = executionBar(
+    parts,
+    {
+      startedAt: 0,
+      finishedAt: 8000,
+      contexts: [
+        {
+          position: 0,
+          startedAt: 0,
+          finishedAt: 500,
+          progress: { operation: "prepare_context", tools: 3, skills: 5 },
+        },
+      ],
+      thoughts: [
+        { position: 0, startedAt: 600, finishedAt: 1000, summary: "Planning" },
+        ...thinking.thoughts,
+      ],
+    },
+    { running: false },
+  );
+  assert.equal(final.label, "Worked for 8s");
+  assert.deepEqual(final.body, [0, 2]);
+  assert.deepEqual(
+    final.details.map((row) => row.kind),
+    ["context", "thought", "part", "thought"],
+  );
+});
+
+test("approval and questions take precedence without counting pending calls", () => {
+  const approval = { ...tool, providerMetadata: { kyler: { state: "approval" } } };
+  const state = { running: true, question: true };
+  const bar = executionBar([approval], { progress: { operation: "thinking" } }, state);
+  assert.equal(bar.label, "Waiting for approval");
+  assert.equal(bar.count, 0);
+  assert.equal(executionBar([], {}, state).label, "Waiting for input");
+});
+
+test("plain answers hide the bar, private thinking only shows a duration, and stops preserve failures", () => {
+  const parts = [text("Hello")];
+  for (const running of [true, false])
+    assert.equal(executionBar(parts, {}, { running }).label, undefined);
+  const thought = executionBar(
+    parts,
+    { thoughts: [{ startedAt: 0, finishedAt: 3000, summary: "" }] },
+    { running: false },
+  );
+  assert.equal(thought.label, "Thought for 3s");
+  assert.equal(thought.expandable, false);
+  const stopped = executionBar(
+    [{ ...tool, result: "error", isError: true }],
+    {},
+    { running: false, interrupted: true, cancelled: true },
+  );
+  assert.equal(stopped.label, "Stopped");
+  assert.equal(stopped.errors, 1);
 });

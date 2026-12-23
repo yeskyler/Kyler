@@ -7,6 +7,7 @@ import {
   MessagePrimitive,
   useAuiState,
   useScrollLock,
+  type ThreadAssistantMessagePart,
   type ToolCallMessagePartProps,
 } from "@assistant-ui/react";
 import {
@@ -25,7 +26,7 @@ import { useChatSettings } from "./chat-settings-context";
 import { ArtifactMarkdown, MessageArtifacts } from "./artifacts";
 import { Image } from "@/components/assistant-ui/elements/image";
 import { File } from "@/components/assistant-ui/elements/file";
-import { Reasoning } from "@/components/assistant-ui/elements/reasoning.aui";
+import type { RunPresentation } from "@/lib/kyler/events";
 import { ToolFallback } from "@/components/assistant-ui/elements/tool-fallback.aui";
 import {
   CollapsibleRoot,
@@ -34,12 +35,10 @@ import {
 } from "@/components/assistant-ui/elements/collapsible-root";
 import { TooltipIconButton } from "@/components/assistant-ui/elements/tooltip-icon-button";
 import {
-  executionSections,
+  executionBar,
+  progressLabel,
   formatRunDuration,
-  isVisibleMessagePart,
-  partitionAssistantParts,
-  groupProcessParts,
-  groupToolCategories,
+  toolLabel,
 } from "@/lib/kyler/assistant-display";
 
 import { isCompactionPart, type Compaction } from "@/lib/kyler/compaction";
@@ -67,7 +66,7 @@ function StandardActivityTool(props: ToolCallMessagePartProps) {
     props.toolName === "apply_patch"
       ? parsePatchResult(data?.patch ?? data?.historyOutput ?? props.result)
       : undefined;
-  const summary = typeof data?.summary === "string" ? data.summary : "";
+  const label = toolLabel(props.toolName, data?.summary, data?.sourceLabel);
   const messageStatus = useAuiState((state) => state.message.status);
   const cancelled =
     data?.state === "cancelled" ||
@@ -112,7 +111,7 @@ function StandardActivityTool(props: ToolCallMessagePartProps) {
             : running
               ? "Running"
               : "Completed";
-  const source = typeof data?.sourceLabel === "string" ? data.sourceLabel : undefined;
+
   const now = Date.now();
   const elapsed =
     typeof data?.startedAt === "number" && (running || typeof data.finishedAt === "number")
@@ -132,8 +131,8 @@ function StandardActivityTool(props: ToolCallMessagePartProps) {
     <div className="min-w-0">
       <button
         type="button"
-        title={`${props.toolName} · ${summary} · ${status}`}
-        aria-label={`${props.toolName}. ${summary}. ${status}. Toggle tool details`}
+        title={`${label} · ${status}`}
+        aria-label={`${label}. ${status}. Toggle tool details`}
         aria-expanded={expanded}
         aria-controls={expanded ? panelId : undefined}
         onClick={() => setExpanded((value) => !value)}
@@ -143,18 +142,8 @@ function StandardActivityTool(props: ToolCallMessagePartProps) {
           aria-hidden
           className={`size-3.5 shrink-0 ${running || preparing ? "animate-spin motion-reduce:animate-none" : ""}`}
         />
-        <span className="max-w-[45%] shrink-0 truncate font-mono font-medium">
-          {props.toolName}
-        </span>
-        {summary && summary !== props.toolName && (
-          <span className="min-w-0 flex-1 truncate opacity-75">{summary}</span>
-        )}
+        <span className="min-w-0 flex-1 truncate font-medium">{label}</span>
         {patch && <PatchSummary result={patch} />}
-        {source && (
-          <span className="hidden max-w-32 shrink-0 truncate rounded bg-muted/60 px-1.5 text-[10px] sm:inline">
-            {source}
-          </span>
-        )}
         {elapsed && (
           <span className="ml-auto shrink-0 text-[10px] tabular-nums opacity-60">{elapsed}</span>
         )}
@@ -289,258 +278,256 @@ function ActivityDetails(props: ToolCallMessagePartProps) {
   );
 }
 
-function ActivityBranch({ category, indices }: { category: string; indices: number[] }) {
-  const [open, setOpen] = useState(true);
-  const panelId = useId();
-  return (
-    <div className="min-w-0">
-      <button
-        type="button"
-        onClick={() => setOpen((value) => !value)}
-        aria-expanded={open}
-        aria-controls={open ? panelId : undefined}
-        className="flex min-h-7 items-center gap-2 rounded-md px-1 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
-      >
-        <span className="font-medium">{category}</span>
-        <span className="text-[11px] opacity-55">
-          · {indices.length} {indices.length === 1 ? "call" : "calls"}
-        </span>
-        <ChevronDownIcon
-          aria-hidden
-          className={`size-3 opacity-50 transition-transform ${open ? "" : "-rotate-90"}`}
-        />
-      </button>
-      {open && (
-        <ul id={panelId} className="ml-2.5 list-none p-0">
-          {indices.map((index) => (
-            <li
-              key={index}
-              className="relative min-w-0 pl-5 before:absolute before:inset-y-0 before:left-0 before:border-l before:border-border/70 after:absolute after:left-0 after:top-4 after:w-3 after:border-t after:border-border/70 last:before:bottom-auto last:before:h-4"
-            >
-              <MessagePrimitive.PartByIndex index={index} components={components} />
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
-  );
-}
-
-function ActivityTree({ indices }: { indices: number[] }) {
-  const message = useAuiState((state) => state.message);
-  if (message.role !== "assistant") return null;
-  const branches = groupToolCategories(message.content, indices);
-  return (
-    <div role="group" aria-label={`${indices.length} tool calls`} className="min-w-0 space-y-2">
-      {branches.map((branch) => (
-        <ActivityBranch key={branch.indices[0]} {...branch} />
-      ))}
-    </div>
-  );
-}
-
-function ThinkingBlock({ index }: { index: number }) {
-  const message = useAuiState((state) => state.message);
-  if (message.role !== "assistant") return null;
-  const part = message.content[index];
-  if (part?.type !== "reasoning" || !part.text.trim()) return null;
-  const streaming = message.status?.type === "running" && index === message.content.length - 1;
-  return (
-    <Reasoning.Root streaming={streaming} variant="ghost" className="mb-0">
-      <Reasoning.Trigger active={streaming} />
-      <Reasoning.Content aria-busy={streaming}>
-        <Reasoning.Text className="max-h-48 overflow-y-auto text-sm text-muted-foreground">
-          <MessagePrimitive.PartByIndex index={index} components={components} />
-        </Reasoning.Text>
-      </Reasoning.Content>
-    </Reasoning.Root>
-  );
-}
-
 const components = {
   Text: ArtifactMarkdown,
-  Reasoning,
+
   Image,
   File,
   tools: { Fallback: ActivityTool },
 };
+
+function RunClock({ startedAt }: { startedAt: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  return (
+    <span className="shrink-0 tabular-nums text-xs">{formatRunDuration(now - startedAt)}</span>
+  );
+}
+
+function ExecutionBar({
+  bar,
+  parts,
+  run,
+  running,
+  interrupted,
+}: {
+  bar: ReturnType<typeof executionBar>;
+  parts: readonly ThreadAssistantMessagePart[];
+  run: RunPresentation;
+  running: boolean;
+  interrupted: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const lock = useScrollLock(root, 200);
+  if (!bar.label) return null;
+  const Icon = bar.waiting
+    ? ShieldQuestionIcon
+    : running
+      ? LoaderCircleIcon
+      : interrupted || bar.errors
+        ? XCircleIcon
+        : CheckIcon;
+  return (
+    <CollapsibleRoot
+      ref={root}
+      open={open && bar.expandable}
+      onOpenChange={(value) => {
+        lock();
+        setOpen(value);
+      }}
+      className="min-w-0"
+    >
+      <CollapsibleTrigger
+        disabled={!bar.expandable}
+        className="flex min-h-8 w-full min-w-0 items-center gap-1.5 rounded text-left text-sm text-muted-foreground enabled:hover:text-foreground focus-visible:outline-ring sm:gap-2"
+      >
+        <Icon
+          aria-hidden
+          className={`size-3.5 shrink-0 ${bar.waiting ? "text-amber-600" : running ? "motion-safe:animate-spin" : interrupted || bar.errors ? "text-destructive" : ""}`}
+        />
+        <span role="status" className="min-w-0 flex-1 truncate text-left" title={bar.label}>
+          <span key={bar.label} className="kyler-activity-label">
+            {bar.label}
+          </span>
+        </span>
+        {bar.errors > 0 && (
+          <span className="shrink-0 text-xs text-destructive">{bar.errors} failed</span>
+        )}
+        {bar.count > 0 && (
+          <span className="shrink-0 text-xs tabular-nums">
+            {bar.count} {bar.count === 1 ? "tool call" : "tool calls"}
+          </span>
+        )}
+        {((running && run.startedAt !== undefined) ||
+          (interrupted && bar.elapsed !== undefined)) && (
+          <>
+            {bar.count > 0 && <span aria-hidden>·</span>}
+            {running && run.startedAt !== undefined ? (
+              <RunClock startedAt={run.startedAt} />
+            ) : (
+              <span className="text-xs tabular-nums">{formatRunDuration(bar.elapsed ?? 0)}</span>
+            )}
+          </>
+        )}
+        {bar.expandable && (
+          <ChevronDownIcon
+            aria-hidden
+            className={`size-3.5 shrink-0 motion-safe:transition-transform ${open ? "rotate-180" : ""}`}
+          />
+        )}
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        {open && (
+          <div className="my-1 ml-1.5 min-w-0 space-y-1 border-l pl-3 text-xs leading-5 text-muted-foreground">
+            {bar.details.map((item, i) => {
+              if (item.kind === "part") {
+                const index = item.index;
+                const part = parts[index];
+                if (part.type === "tool-call")
+                  return (
+                    <MessagePrimitive.PartByIndex
+                      key={part.toolCallId}
+                      index={index}
+                      components={components}
+                    />
+                  );
+                if (part.type === "data" && isCompactionPart(part))
+                  return (
+                    <CompactionSeparator
+                      key={part.id ?? index}
+                      compaction={part.data as Compaction}
+                    />
+                  );
+                if (part.type === "data")
+                  return (
+                    <SubagentRow key={part.id ?? index} task={part.data as SubagentPresentation} />
+                  );
+                return null;
+              }
+              const { startedAt, finishedAt } = item.record;
+              const elapsed =
+                startedAt !== undefined && finishedAt !== undefined
+                  ? finishedAt - startedAt
+                  : undefined;
+              const live =
+                running &&
+                finishedAt === undefined &&
+                (item.kind === "context"
+                  ? run.progress?.operation === "prepare_context"
+                  : run.progress?.operation === "thinking");
+              const title =
+                item.kind === "context"
+                  ? progressLabel(item.record.progress)?.replace(
+                      "Preparing context",
+                      live
+                        ? "Preparing context"
+                        : finishedAt === undefined
+                          ? "Context preparation"
+                          : "Prepared context",
+                    )
+                  : live
+                    ? "Thinking"
+                    : "Thought";
+              return (
+                <div key={item.kind + i} className="px-1.5 py-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span>{title}</span>
+                    {elapsed !== undefined && (
+                      <span className="shrink-0 tabular-nums">
+                        {elapsed < 1000 ? "<1s" : formatRunDuration(elapsed)}
+                      </span>
+                    )}
+                  </div>
+                  {item.kind === "thought" && item.record.summary.trim() && (
+                    <p className="mt-1 max-h-48 overflow-y-auto whitespace-pre-wrap break-words">
+                      {item.record.summary}
+                    </p>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </CollapsibleContent>
+    </CollapsibleRoot>
+  );
+}
 
 export function AssistantMessage() {
   const { session } = useChatSettings();
   const pendingQuestion = usePendingQuestion();
   const message = useAuiState((state) => state.message);
   const running = message.status?.type === "running";
-  const [disclosure, setDisclosure] = useState({ running, open: running });
-  if (disclosure.running !== running) setDisclosure({ running, open: running });
-  const open = disclosure.running === running ? disclosure.open : running;
-  const processRoot = useRef<HTMLDivElement>(null);
-  const lockScroll = useScrollLock(processRoot, 200);
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    if (!running) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [running]);
   if (message.role !== "assistant") return null;
-  const { process, answer } = partitionAssistantParts(message.content);
-  const sections = executionSections(message.content, process);
-  const details = process.filter((index) => !isCompactionPart(message.content[index]));
-  if (
-    sections.length &&
-    !details.length &&
-    !answer.length &&
-    message.status?.type !== "incomplete"
-  ) {
-    return (
-      <MessagePrimitive.Root className="min-w-0 px-2" data-role="assistant">
-        {sections.map(({ indices: [index] }) => {
-          const part = message.content[index];
-          return part.type === "data" ? (
-            <CompactionSeparator key={part.id ?? index} compaction={part.data as Compaction} />
-          ) : null;
-        })}
-      </MessagePrimitive.Root>
-    );
-  }
-  const toolCount = message.content.filter(
-    (part) => part.type === "tool-call" && isVisibleMessagePart(part),
-  ).length;
-  const failedTools = message.content.filter(
-    (part) => part.type === "tool-call" && part.isError && isVisibleMessagePart(part),
-  ).length;
-  const timing = message.metadata.custom.kylerRun as
-    | { startedAt?: number; finishedAt?: number }
-    | undefined;
-  const elapsed =
-    !running && timing?.startedAt
-      ? formatRunDuration((timing.finishedAt ?? now) - timing.startedAt)
-      : undefined;
-  const failed = message.status?.type === "incomplete";
-  const historyStatus = message.metadata.custom.historyStatus;
-  const label = running
-    ? pendingQuestion
-      ? "Waiting for input"
-      : "Working"
-    : historyStatus === "running"
-      ? "Working"
-      : historyStatus === "unknown"
-        ? "History"
-        : failed
-          ? message.status.reason === "cancelled"
-            ? "Stopped"
-            : "Interrupted"
-          : "Completed";
+  const run = (message.metadata.custom.kylerRun as RunPresentation | undefined) ?? {};
+  const interrupted = message.status?.type === "incomplete";
+  const bar = executionBar(message.content, run, {
+    running,
+    question: !!pendingQuestion,
+    interrupted,
+    cancelled: interrupted && message.status.reason === "cancelled",
+    history: message.metadata.custom.historyStatus,
+  });
+  const onlyCompaction = bar.onlyCompaction && !interrupted;
   return (
     <MessagePrimitive.Root
       className="min-w-0 px-2 text-base leading-7 text-foreground"
       data-role="assistant"
     >
-      <CollapsibleRoot
-        ref={processRoot}
-        open={open}
-        onOpenChange={(value) => {
-          lockScroll();
-          setDisclosure({ running, open: value });
-        }}
-        className="mb-5"
-      >
-        <CollapsibleTrigger
-          disabled={!details.length}
-          className="flex w-full items-center gap-2 border-b border-border/65 pb-3 text-left text-sm font-normal text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-default disabled:hover:text-muted-foreground"
-          aria-label={`${label}${elapsed ? `, ${elapsed}` : ""}. ${details.length ? "Toggle execution details" : "No execution details"}`}
-        >
-          {running && !pendingQuestion && (
-            <LoaderCircleIcon
-              aria-hidden
-              className="size-3.5 animate-spin motion-reduce:animate-none"
-            />
-          )}
-          <span>
-            {label}
-            {elapsed ? ` · ${elapsed}` : ""}
-            {toolCount > 0 ? ` · ${toolCount} ${toolCount === 1 ? "tool" : "tools"}` : ""}
-          </span>
-          {failedTools > 0 && (
-            <span className="text-destructive">
-              · {failedTools} {failedTools === 1 ? "tool failed" : "tools failed"}
-            </span>
-          )}
-          {!!details.length && label !== "Working" && (
-            <ChevronDownIcon
-              aria-hidden
-              className={`size-3.5 transition-transform ${open ? "rotate-180" : ""}`}
-            />
-          )}
-        </CollapsibleTrigger>
-        {sections.map((section) => {
-          const index = section.indices[0];
-          const part = message.content[index];
-          if (section.kind === "compaction" && part.type === "data")
-            return (
-              <CompactionSeparator key={part.id ?? index} compaction={part.data as Compaction} />
-            );
-          if (section.kind === "subagent" && part.type === "data")
-            return (
-              <CollapsibleContent key={part.id ?? index}>
-                <SubagentRow task={part.data as SubagentPresentation} />
-              </CollapsibleContent>
-            );
-          const rows = groupProcessParts(message.content, section.indices);
-          return (
-            <CollapsibleContent key={index}>
-              <div className="space-y-4 pt-4" aria-label="Execution details">
-                {rows.map((row) =>
-                  row.kind === "tool" ? (
-                    <ActivityTree key={row.indices[0]} indices={row.indices} />
-                  ) : message.content[row.indices[0]]?.type === "reasoning" ? (
-                    <ThinkingBlock key={row.indices[0]} index={row.indices[0]} />
-                  ) : (
-                    <MessagePrimitive.PartByIndex
-                      key={row.indices[0]}
-                      index={row.indices[0]}
-                      components={components}
-                    />
-                  ),
-                )}
-              </div>
-            </CollapsibleContent>
-          );
-        })}
-      </CollapsibleRoot>
-      <div className="space-y-4" aria-label="Assistant response">
-        {answer.map((index) => (
-          <MessagePrimitive.PartByIndex key={index} index={index} components={components} />
+      {onlyCompaction ? (
+        message.content.map((part, index) =>
+          part.type === "data" && isCompactionPart(part) ? (
+            <CompactionSeparator key={part.id ?? index} compaction={part.data as Compaction} />
+          ) : null,
+        )
+      ) : (
+        <ExecutionBar
+          bar={bar}
+          parts={message.content}
+          run={run}
+          running={running}
+          interrupted={interrupted}
+        />
+      )}
+      <div className="min-w-0 space-y-2">
+        {bar.body.map((index) => (
+          <div
+            key={index}
+            className="kyler-answer min-w-0 break-words"
+            data-streaming={running && index === message.content.length - 1}
+            aria-label="Assistant response"
+          >
+            <MessagePrimitive.PartByIndex index={index} components={components} />
+          </div>
         ))}
       </div>
-      {message.content.map((part) => {
-        const proposal = skillProposal(part);
-        return proposal && part.type === "tool-call" ? (
-          <SkillReview
-            key={`${session.session_id}:${part.toolCallId}:${proposal.fingerprint}`}
-            proposal={proposal}
-            callId={part.toolCallId}
-          />
-        ) : null;
-      })}
-      <MessageQuestion />
-      <MessagePrimitive.Error>
-        <ErrorPrimitive.Root
-          role="alert"
-          className="mt-4 whitespace-pre-wrap break-words rounded-lg border border-destructive/20 bg-destructive/5 px-3 py-2 text-sm text-destructive"
-        >
-          <ErrorPrimitive.Message />
-        </ErrorPrimitive.Root>
-      </MessagePrimitive.Error>
-      <MessageArtifacts />
-      <ActionBarPrimitive.Root
-        hideWhenRunning={false}
-        autohide="never"
-        className="mt-2 flex text-muted-foreground"
-      >
-        <ActionBarPrimitive.Copy render={<TooltipIconButton tooltip="Copy response" />}>
-          {message.isCopied ? <CheckIcon /> : <CopyIcon />}
-        </ActionBarPrimitive.Copy>
-      </ActionBarPrimitive.Root>
+      {!onlyCompaction && (
+        <>
+          {message.content.map((part) => {
+            const proposal = skillProposal(part);
+            return proposal && part.type === "tool-call" ? (
+              <SkillReview
+                key={`${session.session_id}:${part.toolCallId}:${proposal.fingerprint}`}
+                proposal={proposal}
+                callId={part.toolCallId}
+              />
+            ) : null;
+          })}
+          <MessageQuestion />
+          <MessagePrimitive.Error>
+            <ErrorPrimitive.Root
+              role="alert"
+              className="mt-4 whitespace-pre-wrap break-words rounded-lg border border-destructive/20 bg-destructive/5 px-3 py-2 text-sm text-destructive"
+            >
+              <ErrorPrimitive.Message />
+            </ErrorPrimitive.Root>
+          </MessagePrimitive.Error>
+          <MessageArtifacts />
+          <ActionBarPrimitive.Root
+            hideWhenRunning
+            autohide="never"
+            className="mt-2 flex text-muted-foreground"
+          >
+            <ActionBarPrimitive.Copy render={<TooltipIconButton tooltip="Copy response" />}>
+              {message.isCopied ? <CheckIcon /> : <CopyIcon />}
+            </ActionBarPrimitive.Copy>
+          </ActionBarPrimitive.Root>
+        </>
+      )}
     </MessagePrimitive.Root>
   );
 }

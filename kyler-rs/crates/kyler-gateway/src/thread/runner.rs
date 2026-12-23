@@ -374,9 +374,13 @@ async fn projection(event: AgentStreamEvent, state: &ThreadState) -> Option<Even
         AgentStreamEvent::ContextCompaction { compaction } => {
             EventPayload::ContextCompaction { compaction }
         }
+        AgentStreamEvent::ExecutionProgress { progress } => {
+            EventPayload::ExecutionProgress { progress }
+        }
         AgentStreamEvent::StepStarted { step } => EventPayload::StepStarted { step },
-        AgentStreamEvent::ReasoningDelta { step, text } => {
-            EventPayload::ReasoningDelta { step, text }
+        AgentStreamEvent::ReasoningDelta { .. } => return None,
+        AgentStreamEvent::ReasoningSummaryDelta { step, text } => {
+            EventPayload::ReasoningSummaryDelta { step, text }
         }
         AgentStreamEvent::TextDelta { step, text } => EventPayload::TextDelta { step, text },
         AgentStreamEvent::ToolCallDelta { call_id, name } => {

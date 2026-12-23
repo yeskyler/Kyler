@@ -3,6 +3,17 @@ use crate::activity::{ActivityKind, ToolSource};
 
 use serde::{Deserialize, Serialize};
 
+/// Live phase transitions carry only operational information, never model inputs.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum ExecutionProgress {
+    PrepareTools,
+    DiscoverSkills,
+    PrepareContext { tools: usize, skills: Option<usize> },
+    RequestModel,
+    Thinking,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerEvent {
     pub run_id: String,
@@ -35,8 +46,15 @@ pub enum EventPayload {
         model: Option<super::models::ModelInfo>,
         session_id: String,
     },
+    ExecutionProgress {
+        progress: ExecutionProgress,
+    },
     StepStarted {
         step: u32,
+    },
+    ReasoningSummaryDelta {
+        step: u32,
+        text: String,
     },
     ReasoningDelta {
         step: u32,
@@ -99,7 +117,9 @@ impl EventPayload {
             Self::ApprovalUpdated { .. } => "approval_updated",
             Self::PermissionsBound { .. } => "permissions_bound",
             Self::RunStarted { .. } => "run_started",
+            Self::ExecutionProgress { .. } => "execution_progress",
             Self::StepStarted { .. } => "step_started",
+            Self::ReasoningSummaryDelta { .. } => "reasoning_summary_delta",
             Self::ReasoningDelta { .. } => "reasoning_delta",
             Self::TextDelta { .. } => "text_delta",
             Self::ToolCallDelta { .. } => "tool_call_delta",

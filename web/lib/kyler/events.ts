@@ -2,7 +2,32 @@ import type { RequestFailure } from "./errors.ts";
 import type { QuestionRecord } from "./questions.ts";
 import type { Compaction } from "./compaction.ts";
 import type { SubagentPresentation } from "./subagents.ts";
+export type Thought = {
+  position?: number;
+  summary: string;
+  startedAt?: number;
+  finishedAt?: number;
+};
+export type ExecutionProgress =
+  | { operation: "prepare_tools" | "discover_skills" | "request_model" | "thinking" }
+  | { operation: "prepare_context"; tools: number; skills: number | null };
+
+export type ContextRecord = {
+  position: number;
+  progress: Extract<ExecutionProgress, { operation: "prepare_context" }>;
+  startedAt: number;
+  finishedAt?: number;
+};
+export type RunPresentation = {
+  startedAt?: number;
+  finishedAt?: number;
+  progress?: ExecutionProgress;
+  thoughts?: Thought[];
+  contexts?: ContextRecord[];
+};
+
 export type KylerEvent = {
+  progress?: ExecutionProgress;
   task?: SubagentPresentation;
   patch?: import("./patch-changes.ts").PatchResult;
   compaction?: Compaction;

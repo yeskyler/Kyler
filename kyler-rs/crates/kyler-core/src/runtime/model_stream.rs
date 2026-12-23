@@ -40,6 +40,15 @@ async fn read_model_chunk<S: futures::Stream + Unpin>(
     }
 }
 
+pub(super) enum ModelStep {
+    Complete(Option<String>, Option<Vec<ChatCompletionMessageToolCalls>>),
+    Truncated {
+        text: String,
+        has_calls: bool,
+        output_tokens: u32,
+    },
+}
+
 impl Agent {
     pub(super) async fn streaming_response(
         &self,
@@ -47,7 +56,7 @@ impl Agent {
         mut request: CreateChatCompletionRequest,
         session: &mut Session,
         events: &StreamControl,
-    ) -> Result<(Option<String>, Option<Vec<ChatCompletionMessageToolCalls>>)> {
+    ) -> Result<ModelStep> {
         request.stream_options = Some(ChatCompletionStreamOptions {
             include_usage: Some(true),
             include_obfuscation: None,
@@ -77,6 +86,7 @@ impl Agent {
         let mut text = String::new();
         let mut text_event: Option<usize> = None;
         let mut reasoning_event: Option<usize> = None;
+        let mut summary_event: Option<usize> = None;
         let mut calls: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
         let mut finished = None;
         let mut patch_deadline = None;
@@ -125,6 +135,31 @@ impl Agent {
             }
             for choice in chunk.choices.into_iter().filter(|c| c.index == 0) {
                 anyhow::ensure!(finished.is_none(), "model sent content after finish_reason");
+                if let Some(delta) = choice.delta.public_summary.filter(|s| !s.is_empty()) {
+                    if let Some(index) = summary_event {
+                        if let ContentItem::ReasoningSummary { text } =
+                            &mut session.events[index].content[0]
+                        {
+                            text.push_str(&delta);
+                        }
+                        session.touch();
+                    } else {
+                        self.record(
+                            session,
+                            vec![ContentItem::ReasoningSummary {
+                                text: delta.clone(),
+                            }],
+                        )?;
+                        summary_event = Some(session.events.len() - 1);
+                    }
+                    text_event = None;
+                    events
+                        .emit(AgentStreamEvent::ReasoningSummaryDelta {
+                            step: session.current_execution()?.current_step,
+                            text: delta,
+                        })
+                        .await?;
+                }
                 if let Some(delta) = choice
                     .delta
                     .reasoning_content
@@ -152,6 +187,11 @@ impl Agent {
                             }],
                         )?;
                         reasoning_event = Some(session.events.len() - 1);
+                        events
+                            .emit(AgentStreamEvent::ExecutionProgress {
+                                progress: kyler_protocol::api::event::ExecutionProgress::Thinking,
+                            })
+                            .await?;
                     }
                     text_event = None;
                     events
@@ -171,6 +211,7 @@ impl Agent {
                             timing.text_bytes += delta.len();
                         }
                         reasoning_event = None;
+                        summary_event = None;
                         if let Some(index) = text_event {
                             if let ContentItem::Message { content, .. } =
                                 &mut session.events[index].content[0]
@@ -249,6 +290,18 @@ impl Agent {
         // Calibrate once, against the final known input count, rather than each snapshot.
         session.memory.observe_prompt_tokens(reported.prompt_tokens);
         let reason = finished.context("model stream ended without finish_reason")?;
+        if matches!(reason, FinishReason::Length) {
+            session.memory.record_model_response(
+                &self.model,
+                reported.completion_tokens,
+                request_elapsed,
+            );
+            return Ok(ModelStep::Truncated {
+                text,
+                has_calls: !calls.is_empty(),
+                output_tokens: reported.completion_tokens,
+            });
+        }
         anyhow::ensure!(
             matches!(reason, FinishReason::Stop | FinishReason::ToolCalls),
             "model stream did not complete successfully: {reason:?}"
@@ -279,7 +332,7 @@ impl Agent {
             reported.completion_tokens,
             request_elapsed,
         );
-        Ok((
+        Ok(ModelStep::Complete(
             (!text.is_empty()).then_some(text),
             (!calls.is_empty()).then_some(calls),
         ))

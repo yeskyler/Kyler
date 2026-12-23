@@ -1,7 +1,7 @@
 //! Stateless Responses mapping. Opaque reasoning stays private to one execution.
 use crate::transport::{ModelChunk, ModelSession};
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use async_openai::error::OpenAIError;
 use futures::{StreamExt, stream::BoxStream};
@@ -24,6 +24,55 @@ fn output_text(items: &[Value]) -> String {
         .filter_map(|p| p["text"].as_str().or_else(|| p["refusal"].as_str()))
         .collect()
 }
+// Check the final projection, including calls restored from native Responses
+// output. Old Chat Completions IDs are scoped to a batch, not a session.
+fn validate_history(items: &mut [Value]) -> Result<(), OpenAIError> {
+    let mut pending = HashMap::new();
+    let mut seen = HashSet::new();
+    let malformed = || OpenAIError::InvalidArgument(crate::error::INVALID_TOOL_HISTORY.into());
+    for (index, item) in items.iter_mut().enumerate() {
+        match item["type"].as_str() {
+            Some("function_call") => {
+                let id = item["call_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(malformed)?
+                    .to_owned();
+                if pending.contains_key(&id) {
+                    return Err(malformed());
+                }
+                let mut wire = id.clone();
+                if !seen.insert(wire.clone()) {
+                    if item.get("id").is_some() {
+                        return Err(malformed());
+                    }
+                    wire = format!("call_kyler_{index}");
+                    while !seen.insert(wire.clone()) {
+                        wire.push('_');
+                    }
+                    item["call_id"] = json!(wire);
+                }
+                pending.insert(id, wire);
+            }
+            Some("function_call_output") => {
+                let id = item["call_id"].as_str().ok_or_else(malformed)?;
+                item["call_id"] = json!(pending.remove(id).ok_or_else(malformed)?);
+            }
+            _ if !pending.is_empty() && item["role"] == "user" => return Err(malformed()),
+            _ => {}
+        }
+    }
+    if !pending.is_empty() {
+        return Err(malformed());
+    }
+    Ok(())
+}
+
+fn output_limited(response: &Value) -> bool {
+    response["status"] == "incomplete"
+        && response["incomplete_details"]["reason"] == "max_output_tokens"
+}
+
 impl Continuation {
     fn remember(&mut self, response: &Value) {
         if let Some(output) = response["output"].as_array() {
@@ -100,6 +149,7 @@ impl Continuation {
                 input.push(json!({"type":"function_call","call_id":call["id"],"name":call["function"]["name"],"arguments":call["function"]["arguments"]}));
             }
         }
+        validate_history(&mut input)?;
         let mut result = json!({"model":request["model"],"input":input,"store":false,"include":["reasoning.encrypted_content"]});
         if let Some(limit) = request
             .get("max_completion_tokens")
@@ -176,6 +226,16 @@ fn check(response: &Value) -> Result<(), OpenAIError> {
 pub(crate) async fn complete(session: &ModelSession, request: Value) -> Result<Value, OpenAIError> {
     let projected = session.continuation.lock().await.request(&request)?;
     let response: Value = session.sdk.responses().create_byot(projected).await?;
+    if output_limited(&response) {
+        let output = response["output"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        return Ok(
+            json!({"id":response["id"],"object":"chat.completion","created":0,"model":request["model"],
+            "choices":[{"index":0,"message":{"role":"assistant","content":output_text(output)},"finish_reason":"length"}],"usage":usage(&response)}),
+        );
+    }
     check(&response)?;
     session.continuation.lock().await.remember(&response);
     let output = response["output"]
@@ -213,7 +273,12 @@ pub(crate) async fn stream(
             if completed { Err(invalid("Responses sent data after completion"))?; }
             match event["type"].as_str().unwrap_or_default() {
                 "response.output_text.delta" | "response.refusal.delta" => { yield chunk(json!({"content":event["delta"]}), None, None)?; }
-                "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => { yield chunk(json!({"reasoning":event["delta"]}), None, None)?; }
+                "response.reasoning_summary_text.delta" => {
+                    let mut summary = chunk(json!({}), None, None)?;
+                    summary.choices[0].delta.public_summary = event["delta"].as_str().map(str::to_owned);
+                    yield summary;
+                }
+                "response.reasoning_text.delta" => { yield chunk(json!({"reasoning":event["delta"]}), None, None)?; }
                 "response.output_item.added" if event["item"]["type"]=="function_call" => {
                     let index=event["output_index"].as_u64().ok_or_else(||invalid("Missing Responses output index"))?;
                     let item=&event["item"];
@@ -246,11 +311,53 @@ pub(crate) async fn stream(
                     completed=true;
                 }
                 "response.failed" => { Err(stream_failure(&event["response"]["error"]))?; }
-                "error" => { Err(stream_failure(&event))?; }
+                "error" => {
+                    if event["error"].is_object() {
+                        Err(OpenAIError::StreamError(Box::new(async_openai::error::StreamError::EventStream(event.to_string()))))?;
+                    }
+                    Err(stream_failure(&event))?;
+                }
+                "response.incomplete" if output_limited(&event["response"]) => {
+                    yield chunk(json!({}),Some("length"),Some(usage(&event["response"])))?;
+                    completed=true;
+                }
                 "response.incomplete" => { Err(OpenAIError::StreamError(Box::new(async_openai::error::StreamError::EventStream("Responses stream was incomplete".into()))))?; }
                 _ => {}
             }
         }
         if !completed { Err(invalid("Responses stream ended before completion"))?; }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_protocols_keeps_complete_pairs_and_scopes_reused_ids() {
+        let call = json!({"role":"assistant","tool_calls":[{"id":"same","function":{"name":"load_skill","arguments":"{}"}}]});
+        let result = json!({"role":"tool","tool_call_id":"same","content":"done"});
+        let project = |messages: Value| {
+            Continuation::default().request(&json!({"model":"fixture","messages":messages}))
+        };
+        let value =
+            project(json!([call,result,{"role":"user","content":"again"},call,result])).unwrap();
+        let input = &value["input"];
+        assert_eq!(input[0]["call_id"], input[1]["call_id"]);
+        assert_eq!(input[3]["call_id"], input[4]["call_id"]);
+        assert_ne!(input[0]["call_id"], input[3]["call_id"]);
+        assert!(project(json!([call])).is_err());
+        assert!(project(json!([result])).is_err());
+        assert!(project(json!([call, call, result])).is_err());
+    }
+
+    #[test]
+    fn only_output_limit_incompletes_are_recoverable() {
+        assert!(output_limited(
+            &json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}})
+        ));
+        assert!(!output_limited(
+            &json!({"status":"incomplete","incomplete_details":{"reason":"content_filter"}})
+        ));
+    }
 }

@@ -43,7 +43,10 @@ pub fn history(session: &Session, cursor: usize, limit: usize) -> Result<History
                         compaction: compaction.clone(),
                     }
                 }
-                ContentItem::Reasoning { text } => HistoryContent::Reasoning { text: text.clone() },
+                ContentItem::Reasoning { .. } => continue,
+                ContentItem::ReasoningSummary { text } => {
+                    HistoryContent::ReasoningSummary { text: text.clone() }
+                }
                 ContentItem::Message { role, content } => HistoryContent::Message {
                     role: role.as_str().into(),
                     text: content.clone(),

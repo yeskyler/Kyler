@@ -200,23 +200,23 @@ test("legacy servers keep readable text history without inventing missing tool m
   assert.equal(messages[0].metadata?.custom?.historyStatus, "unknown");
 });
 
-test("provider reasoning is replayed separately from the assistant answer", () => {
+test("only explicitly public summaries are restored and kept outside the answer", () => {
   const page: HistoryEvent[] = [
     {
       id: "thinking",
       execution_id: "e1",
       timestamp_ms: 1100,
       content: [
-        { type: "reasoning", text: "Inspect the project." },
+        { type: "reasoning", text: "private detail" },
+        { type: "reasoning_summary", text: "Inspect the project." },
         { type: "message", role: "assistant", text: "Done." },
       ],
     },
   ];
   const messages = historyMessages(page, [execution], "session");
-  assert.deepEqual(messages[0].content, [
-    { type: "reasoning", text: "Inspect the project." },
-    { type: "text", text: "Done." },
-  ]);
+  assert.deepEqual(messages[0].content, [{ type: "text", text: "Done." }]);
+  assert.doesNotMatch(JSON.stringify(messages), /private detail/);
+  assert.match(JSON.stringify(messages[0].metadata), /Inspect the project/);
   const plain = historyMessages(
     [{ ...page[0], content: [{ type: "message", role: "assistant", text: "Done." }] }],
     [execution],

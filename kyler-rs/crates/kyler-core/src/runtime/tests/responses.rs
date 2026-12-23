@@ -27,6 +27,8 @@ async fn respond(State(state): State<Fixture>, Json(request): Json<Value>) -> Re
     if request["stream"] == true {
         let mut events = Vec::new();
         if index == 0 {
+            events
+                .push(json!({"type":"response.reasoning_text.delta","delta":"private reasoning"}));
             events.push(json!({"type":"response.reasoning_summary_text.delta","delta":"Checking the tool."}));
             events.push(json!({"type":"response.output_text.delta","delta":"Using a tool."}));
             events.push(json!({"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"fc_one","call_id":"call_one","name":"remember","arguments":""}}));
@@ -83,9 +85,14 @@ async fn responses_streaming_and_complete_preserve_opaque_items_and_tool_call_id
             .unwrap();
         let result = if streaming {
             let mut source = agent.run_stream("remember 42").await.unwrap();
+            let mut summary = String::new();
             while let Some(event) = source.next().await {
+                if let crate::AgentStreamEvent::ReasoningSummaryDelta { text, .. } = &event {
+                    summary.push_str(text);
+                }
                 assert!(!format!("{event:?}").contains("OPAQUE_REASONING"));
             }
+            assert_eq!(summary, "Checking the tool.");
             source.finish().await.unwrap()
         } else {
             agent.run("remember 42").await.unwrap()
