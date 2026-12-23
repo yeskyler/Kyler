@@ -63,7 +63,7 @@ pub fn packages(_settings: &SkillSettings) -> anyhow::Result<Vec<Package>> {
                 .find(|(path, _)| *path == "SKILL.md")
                 .map(|(_, text)| *text)
                 .ok_or_else(|| anyhow::anyhow!("built-in skill is missing SKILL.md"))?;
-            let (name, display_name, description, instructions) =
+            let (name, display_name, description, instructions, activation_keywords) =
                 loader::instructions(text.as_bytes())?;
             anyhow::ensure!(name == skill.name, "built-in skill name mismatch");
             let mut files = BTreeMap::new();
@@ -84,6 +84,7 @@ pub fn packages(_settings: &SkillSettings) -> anyhow::Result<Vec<Package>> {
             let fingerprint = loader::digest(&serde_json::to_vec(&files)?);
             let path = format!("builtin://{name}");
             Ok(Package {
+                activation_keywords,
                 info: SkillInfo {
                     id: loader::digest(path.as_bytes()),
                     name,

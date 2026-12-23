@@ -237,19 +237,7 @@ impl SkillManager {
         let fingerprint = fingerprint.to_owned();
         let settings = self.settings.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            checked_directory(&root)?;
-            let mut options = fs::OpenOptions::new();
-            options.create(true).truncate(false).read(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    .mode(0o600);
-            }
-            let lock = options.open(root.join(".write.lock"))?;
-            ensure!(lock.metadata()?.is_file(), "invalid skill lock");
-            lock.lock()?;
+            let _lock = lock_directory(&root)?;
             ensure!(
                 source.parent() == Some(root.canonicalize()?.as_path()),
                 "skill is outside user directory"
@@ -427,11 +415,40 @@ fn checked_directory(path: &Path) -> Result<()> {
                     "skill directory cannot contain symlinks or non-directories"
                 );
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => fs::create_dir(&current)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if let Err(error) = fs::create_dir(&current) {
+                    if error.kind() != ErrorKind::AlreadyExists
+                        || !fs::symlink_metadata(&current)?.is_dir()
+                    {
+                        return Err(error.into());
+                    }
+                }
+            }
             Err(error) => return Err(error.into()),
         }
     }
     Ok(())
+}
+
+fn lock_directory(root: &Path) -> Result<fs::File> {
+    checked_directory(root)?;
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        options
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .mode(0o600);
+    }
+    let lock = options.open(root.join(".write.lock"))?;
+    ensure!(
+        lock.metadata()?.is_file(),
+        "skill lock must be a regular file"
+    );
+    lock.lock()?;
+    Ok(lock)
 }
 
 fn publish(
@@ -473,23 +490,7 @@ fn publish(
             .context("skill package size overflow")?;
         ensure!(total <= 8 * 1024 * 1024, "skill package exceeds 8 MiB");
     }
-    checked_directory(root)?;
-    let mut options = fs::OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        options
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .mode(0o600);
-    }
-    let lock = options.open(root.join(".write.lock"))?;
-    ensure!(
-        lock.metadata()?.is_file(),
-        "skill lock must be a regular file"
-    );
-    lock.lock()?;
+    let _lock = lock_directory(root)?;
     let destination = root.join(name);
     let source = match scope {
         SkillScope::User => SkillSource::User,
@@ -575,4 +576,77 @@ fn publish(
         return Err(error.into());
     }
     Ok(loader::package(&destination, source, settings)?.info)
+}
+
+macro_rules! templates {
+    ($($name:literal),*) => {
+        [$(($name, include_str!(concat!("../user-defaults/", $name, "/SKILL.md")))),*]
+    };
+}
+pub(super) const DEFAULTS: &[(&str, &str)] = &templates!(
+    "pptx",
+    "docx",
+    "xlsx",
+    "pdf",
+    "writing",
+    "translate",
+    "data-analysis",
+    "diagram",
+    "deep-research",
+    "frontend-design",
+    "meeting-notes",
+    "summarize",
+    "web-search",
+    "news-aggregator",
+    "github-search",
+    "arxiv",
+    "wiki-search",
+    "weather-forecast"
+);
+
+// These templates become ordinary editable user packages. The marker survives
+// package removals so rebuilding or restarting never reinstalls a deleted skill.
+pub(super) fn initialize_user_skills(settings: &SkillSettings) -> Result<()> {
+    let root = &settings.user_directory;
+    let marker = root.join(".defaults-installed");
+    if !settings.enabled || marker.try_exists()? {
+        return Ok(());
+    }
+    let _lock = lock_directory(root)?;
+    if marker.try_exists()? {
+        return Ok(());
+    }
+    let mut existing = std::collections::HashSet::new();
+    let mut count = 0;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        count += 1;
+        if count >= 128 {
+            break;
+        }
+        if entry.file_type()?.is_dir() {
+            if let Ok(package) = loader::package(&entry.path(), SkillSource::User, settings) {
+                existing.insert(package.info.name);
+            }
+        }
+    }
+    for &(name, text) in DEFAULTS {
+        let destination = root.join(name);
+        if count >= 128 || existing.contains(name) || destination.symlink_metadata().is_ok() {
+            continue;
+        }
+        let stage = tempfile::Builder::new()
+            .prefix(".skill-stage-")
+            .tempdir_in(root)?;
+        fs::write(stage.path().join("SKILL.md"), text)?;
+        let package = loader::package(stage.path(), SkillSource::User, settings)?;
+        ensure!(package.info.name == name, "invalid default skill name");
+        fs::rename(stage.path(), destination)?;
+        count += 1;
+    }
+    fs::File::create_new(marker)?;
+    Ok(())
 }

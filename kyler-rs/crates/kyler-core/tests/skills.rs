@@ -38,7 +38,7 @@ async fn project_approval_is_scoped_fingerprinted_and_preserved_across_reload() 
     );
     let manager = Arc::new(SkillManager::new(settings.clone()).unwrap());
     let infos = manager.list(Some(&workspace), false).await.unwrap();
-    assert_eq!(infos.len(), 4);
+    assert_eq!(infos.iter().filter(|info| info.name == "review").count(), 2);
     assert!(infos.iter().any(|i| i.status == SkillStatus::Shadowed));
     let project = infos
         .iter()
@@ -240,14 +240,22 @@ async fn builtins_are_embedded_enabled_and_follow_override_precedence() {
     let root = tempfile::tempdir().unwrap();
     let settings = settings(root.path());
     let manager = Arc::new(SkillManager::new(settings.clone()).unwrap());
-    let builtin = manager.list(None, false).await.unwrap();
-    assert_eq!(builtin.len(), 2);
+    let builtin: Vec<_> = manager
+        .list(None, false)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|info| info.source == SkillSource::Builtin)
+        .collect();
+    assert_eq!(builtin.len(), 3);
     assert!(
         builtin
             .iter()
             .all(|p| p.source == SkillSource::Builtin && p.status == SkillStatus::Enabled)
     );
-    assert!(!settings.user_directory.exists());
+    for name in ["review-agent", "skill-creator", "skill-installer"] {
+        assert!(!settings.user_directory.join(name).exists());
+    }
     let snapshot = manager.snapshot(None).await.unwrap();
     assert!(
         snapshot
@@ -847,6 +855,80 @@ async fn structured_selection_loads_the_exact_version_before_the_first_model_req
         1,
         "stale selections must fail before any model request"
     );
+    agent.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn implicit_skill_selection_preloads_only_relevant_enabled_packages() {
+    use axum::{Json, Router, routing::post};
+    use serde_json::{Value, json};
+    use std::future::IntoFuture;
+    async fn model(Json(request): Json<Value>) -> Json<Value> {
+        let names: Vec<_> = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["tool_calls"].as_array())
+            .flatten()
+            .map(|c| {
+                assert_eq!(c["function"]["name"], "load_skill");
+                let args: Value =
+                    serde_json::from_str(c["function"]["arguments"].as_str().unwrap()).unwrap();
+                args["name"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        Json(
+            json!({"id":"fixture","object":"chat.completion","created":0,"model":"test","choices":[{"index":0,"message":{"role":"assistant","content":format!("loaded:{}",names.join(","))},"finish_reason":"stop"}]}),
+        )
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut config = AppConfig::default();
+    config.skills = settings(root.path());
+    config.session.directory = root.path().join("sessions");
+    let manager = Arc::new(SkillManager::new(config.skills.clone()).unwrap());
+    let snapshot = manager.snapshot(None).await.unwrap();
+    let pdf = &snapshot.available["pdf"].info;
+    manager
+        .action(None, &pdf.id, SkillAction::Disable, &pdf.fingerprint)
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    config.llm.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    config.llm.model = "test".into();
+    config.llm.api_key = SecretString::new("fixture");
+    config.llm.discover_models = false;
+    let server = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new().route("/v1/chat/completions", post(model)),
+        )
+        .into_future(),
+    );
+    let agent = Agent::from_config_with_tools(&config, Arc::new(Default::default()))
+        .await
+        .unwrap();
+    for (query, expected) in [
+        ("帮我做一份PPT", "pptx"),
+        ("Create a Word document in DOCX and export PDF", "docx"),
+        ("分析销售数据并生成Excel", "data-analysis,xlsx"),
+        ("画一个架构图", "diagram"),
+        ("联网搜索魔搭社区", "web-search"),
+        ("搜索最新新闻", "news-aggregator"),
+        ("查一下北京天气", "weather-forecast"),
+        ("Find GitHub repositories", "github-search"),
+        ("检索论文", "arxiv"),
+        ("查找维基百科词条", "wiki-search"),
+        ("不要联网搜索", ""),
+        ("你好", ""),
+        ("PPT是什么", ""),
+        ("不要生成PPT", ""),
+        ("make an excellent report", ""),
+        ("@writing 制作PPT", "writing"),
+    ] {
+        let result = agent.run(query).await.unwrap();
+        assert_eq!(result.output, format!("loaded:{expected}"), "{query}");
+    }
     agent.shutdown().await;
     server.abort();
 }

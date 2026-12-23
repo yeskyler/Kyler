@@ -34,10 +34,22 @@ impl Agent {
                 "Requested connector {id} has no tools available under this session policy yet. Check its connection status and permissions, then retry after discovery completes."
             );
         }
-        let names = references(input);
+        let mut names = references(input);
         let mut selected = session.current_execution()?.selected_skills.clone();
         if names.is_empty() && selected.is_empty() {
-            return Ok(());
+            let Some(snapshot) = &self.skill_snapshot else {
+                return Ok(());
+            };
+            names = automatic_skills(
+                input,
+                snapshot
+                    .available
+                    .values()
+                    .map(|pkg| (pkg.info.name.as_str(), pkg.activation_keywords.as_slice())),
+            );
+            if names.is_empty() {
+                return Ok(());
+            }
         }
         let snapshot = self
             .skill_snapshot
@@ -96,4 +108,39 @@ impl Agent {
         }
         names
     }
+}
+
+// Keep ambiguous requests for semantic selection by the model. Only current
+// user text can trigger a preload, never a tool result or attachment body.
+fn automatic_skills<'a>(
+    input: &str,
+    packages: impl Iterator<Item = (&'a str, &'a [String])>,
+) -> Vec<String> {
+    if input.len() > 1024 || input.contains(['?', '？', '`']) {
+        return vec![];
+    }
+    let text = input.to_lowercase();
+    let contains = |term: &str| {
+        text.match_indices(term).any(|(start, _)| {
+            let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            (!term.starts_with(word) || !text[..start].ends_with(word))
+                && (!term.ends_with(word) || !text[start + term.len()..].starts_with(word))
+        })
+    };
+    let exclusions = "不要 不用 无需 别 禁止 不需要 不生成 不使用 不做 不想 不要用 什么是 是什么 如何 怎么 解释 介绍一下 举例 只看 先看看 \
+        no not without don't avoid explain what how instead";
+    let actions = "搜 查找 查一下 查询 网上查 查下 检索 search find lookup 做 制作 创建 生成 导出 整理 编写 写一 绘制 画 设计 修改 编辑 分析 调研 研究 合并 拆分 翻译 转换 提取 总结 \
+        create make generate build design draw export edit write convert translate analyze analyse summarize merge split prepare";
+    if exclusions.split_whitespace().any(contains) || !actions.split_whitespace().any(contains) {
+        return vec![];
+    }
+    let mut matches = packages
+        .filter(|(_, terms)| terms.iter().any(|term| contains(term)))
+        .map(|(name, _)| name.to_owned())
+        .take(4)
+        .collect::<Vec<_>>();
+    if matches.len() > 3 {
+        matches.clear();
+    }
+    matches
 }

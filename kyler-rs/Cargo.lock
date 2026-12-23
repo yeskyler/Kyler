@@ -2814,6 +2814,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "tracing",
  "zip 8.6.0",
 ]
 

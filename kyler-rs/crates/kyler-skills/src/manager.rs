@@ -101,6 +101,9 @@ impl SkillManager {
             &std::env::current_dir()?,
             std::env::var_os("HOME").as_deref().map(Path::new),
         )?;
+        if let Err(error) = super::storage::initialize_user_skills(&settings) {
+            tracing::warn!(%error, "Could not initialize default user skills");
+        }
         Ok(Self {
             settings,
             catalogs: Mutex::new(BTreeMap::new()),

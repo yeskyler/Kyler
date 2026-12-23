@@ -417,6 +417,43 @@ stale schemas; remote side-effecting calls are never automatically replayed.
 
 ## Skills and directory budgets
 
+On first initialization with skills enabled, Kyler installs eighteen editable
+user skills in `skills.user_directory` (default `~/.kyler/skills`). These are
+`pptx`, `docx`, `xlsx`, `pdf`, `writing`, `translate`, `data-analysis`,
+`diagram`, `deep-research`, `frontend-design`, `meeting-notes`, `summarize`,
+`web-search`, `news-aggregator`, `github-search`, `arxiv`, `wiki-search` and
+`weather-forecast`. The last six provide keyless lookup recipes for public
+queries using Python 3 and curl. They require network access, observe service
+limits and may be unavailable on some networks. Open-Meteo's free weather
+service is for non-commercial use. Queries go to the selected external service.
+Do not include private data. Model usage is billed separately.
+
+Existing directories with an initialization marker keep their installed set.
+To add a new default manually, run `kyler skills install kyler-rs/crates/kyler-skills/user-defaults/web-search`
+from the checkout with a running server, substituting the desired package name. Existing names and
+paths are preserved, subject to the directory's 128-entry limit. The hidden
+`.defaults-installed` marker prevents reinstallation after removal. Deleting
+the entire directory also removes this marker. These packages provide guidance
+and do not install external programs or grant tool access.
+
+Explicit skill selections take priority. Without a selection, the runtime can
+preload up to three matching enabled skills before the first model request.
+It checks short English or Chinese task requests for an action and skill keywords.
+Questions, exclusions, long prompts and ambiguous matches are left to the model.
+The model can also call `load_skill` based on a skill's description. Preloads use
+the same version checks, tool events and permissions as manual selections.
+
+To opt a custom skill into keyword matching, add hints to its SKILL.md frontmatter.
+Use distinctive terms for the intended deliverable. The first 16 entries are
+considered, with a length of 2 to 64 UTF-8 bytes each.
+
+```yaml
+metadata:
+  display-name: Flowchart
+  activation:
+    keywords: ["flowchart", "流程图"]
+```
+
 Skills use progressive loading, not BM25 tool selection. The model sees metadata
 for enabled packages and chooses relevant guidance by description. Explicit
 `@skill-name` / `$skill-name` inputs are loaded by core before the first model

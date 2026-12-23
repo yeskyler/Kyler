@@ -389,7 +389,9 @@ async fn review_agent_builtin_is_discoverable_resource_scoped_and_fingerprint_bo
     assert_eq!(info.path, "builtin://review-agent");
     assert_eq!(info.source, SkillSource::Builtin);
     assert_eq!(info.status, SkillStatus::Enabled);
-    assert!(!settings.user_directory.exists());
+    for name in ["review-agent", "skill-creator", "skill-installer"] {
+        assert!(!settings.user_directory.join(name).exists());
+    }
     let reference = SkillReference {
         id: info.id.clone(),
         fingerprint: info.fingerprint.clone(),
@@ -451,4 +453,81 @@ async fn skill_display_names_are_optional_and_do_not_change_invocation_identity(
     let legacy: kyler_protocol::api::skills::SkillInfo =
         serde_json::from_value(serialized).unwrap();
     assert_eq!(legacy.label(), "custom");
+}
+
+#[tokio::test]
+async fn defaults_are_editable_user_packages_and_removals_survive_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = settings(temp.path());
+    let root = &config.user_directory;
+    let manager = Arc::new(SkillManager::new(config.clone()).unwrap());
+    let snapshot = manager.snapshot(None).await.unwrap();
+    assert_eq!(
+        snapshot
+            .available
+            .values()
+            .filter(|p| p.info.source == SkillSource::User)
+            .count(),
+        18
+    );
+    let pdf = &snapshot.available["pdf"].info;
+    manager
+        .action(None, &pdf.id, SkillAction::Disable, &pdf.fingerprint)
+        .await
+        .unwrap();
+    let pptx = &snapshot.available["pptx"].info;
+    manager
+        .remove_user(&pptx.id, &pptx.fingerprint)
+        .await
+        .unwrap();
+    package(root, "docx", "My instructions");
+    let next = Arc::new(SkillManager::new(config.clone()).unwrap());
+    let snapshot = next.snapshot(None).await.unwrap();
+    assert!(!snapshot.available.contains_key("pptx"));
+    assert!(!snapshot.available.contains_key("pdf"));
+    assert!(root.join("pdf/SKILL.md").is_file());
+    assert_eq!(snapshot.available["docx"].instructions, "My instructions");
+}
+
+#[test]
+fn defaults_respect_disabled_skills_and_existing_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = settings(temp.path());
+    config.enabled = false;
+    SkillManager::new(config.clone()).unwrap();
+    let root = &config.user_directory;
+    assert!(!root.exists());
+    config.enabled = true;
+    package(root, "pptx", "Custom deck");
+    fs::rename(root.join("pptx"), root.join("custom")).unwrap();
+    fs::create_dir(root.join("pdf")).unwrap();
+    SkillManager::new(config.clone()).unwrap();
+    assert!(!root.join("pptx").exists());
+    assert!(!root.join("pdf/SKILL.md").exists());
+    assert!(root.join("xlsx/SKILL.md").exists());
+}
+
+#[tokio::test]
+async fn original_default_gets_activation_hints_without_rewriting_edited_packages() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = settings(temp.path());
+    let root = &config.user_directory;
+    let original = include_str!("../user-defaults/pptx/SKILL.md")
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("  activation:"))
+        .collect::<String>();
+    let file = root.join("pptx/SKILL.md");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, &original).unwrap();
+    package(root, "docx", "Custom workflow");
+    let manager = Arc::new(SkillManager::new(config).unwrap());
+    let snapshot = manager.snapshot(None).await.unwrap();
+    assert!(
+        snapshot.available["pptx"]
+            .activation_keywords
+            .iter()
+            .any(|k| k == "ppt")
+    );
+    assert!(snapshot.available["docx"].activation_keywords.is_empty());
+    assert_eq!(fs::read_to_string(file).unwrap(), original);
 }

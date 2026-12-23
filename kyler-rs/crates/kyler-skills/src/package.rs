@@ -19,6 +19,7 @@ pub struct Package {
     pub info: SkillInfo,
     pub root: PathBuf,
     pub instructions: String,
+    pub activation_keywords: Vec<String>,
     pub files: BTreeMap<String, String>,
 }
 #[derive(Deserialize)]
@@ -32,6 +33,8 @@ struct Metadata {
 struct UiMetadata {
     #[serde(rename = "display-name")]
     display_name: Option<String>,
+    #[serde(default)]
+    activation: serde_json::Value,
 }
 pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -100,7 +103,21 @@ pub fn package_with_policy(
         policy.check_read(&root, &root.join("SKILL.md"))?;
     }
     let bytes = read_file(&root, Path::new("SKILL.md"), settings.max_instruction_bytes)?;
-    let (name, display_name, description, instructions) = instructions(&bytes)?;
+    let (name, display_name, description, instructions, mut activation_keywords) =
+        instructions(&bytes)?;
+    // Earlier installs lack activation metadata. Only inherit hints when the
+    // original package text is byte-identical, never by directory name alone.
+    if source == SkillSource::User && activation_keywords.is_empty() {
+        if let Some((_, template)) = super::storage::DEFAULTS.iter().find(|(n, _)| *n == name) {
+            let original = template
+                .split_inclusive('\n')
+                .filter(|line| !line.starts_with("  activation:"))
+                .collect::<String>();
+            if original.as_bytes() == bytes {
+                activation_keywords = self::instructions(template.as_bytes())?.4;
+            }
+        }
+    }
     let mut files = BTreeMap::new();
     let mut total = 0;
     collect(
@@ -119,6 +136,7 @@ pub fn package_with_policy(
     let fingerprint = digest(&serde_json::to_vec(&files)?);
     let id = digest(root.to_string_lossy().as_bytes());
     Ok(Package {
+        activation_keywords,
         info: SkillInfo {
             id,
             name,
@@ -237,7 +255,9 @@ fn open_resource(root: &Path, relative: &Path) -> Result<fs::File> {
     Ok(fs::File::open(root.join(relative))?)
 }
 
-pub(super) fn instructions(bytes: &[u8]) -> Result<(String, Option<String>, String, String)> {
+pub(super) fn instructions(
+    bytes: &[u8],
+) -> Result<(String, Option<String>, String, String, Vec<String>)> {
     let text = std::str::from_utf8(bytes)
         .context("SKILL.md must be UTF-8")?
         .replace("\r\n", "\n");
@@ -284,10 +304,24 @@ pub(super) fn instructions(bytes: &[u8]) -> Result<(String, Option<String>, Stri
             "invalid skill display name"
         );
     }
+    let keywords = metadata
+        .metadata
+        .activation
+        .get("keywords")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .take(16)
+        .filter_map(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| (2..=64).contains(&s.len()) && !s.chars().any(char::is_control))
+        .map(str::to_lowercase)
+        .collect();
     Ok((
         metadata.name,
         metadata.metadata.display_name,
         metadata.description,
         instructions,
+        keywords,
     ))
 }
