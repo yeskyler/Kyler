@@ -1720,3 +1720,39 @@ test("private deltas only start a clock and multiple rounds keep public summarie
     { position: 1, startedAt: 4000, finishedAt: 6000, summary: "Public summary" },
   ]);
 });
+
+test("summary boundaries split same-step prose and separate successive reasoning rounds", async (t) => {
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path.endsWith("/runs")) return Response.json({ run_id: "stages" });
+    return stream([
+      { seq: 1, type: "text_delta", text: "First", step: 1, timestamp_ms: 100 },
+      { seq: 2, type: "reasoning_summary_delta", text: "Review", step: 1, timestamp_ms: 200 },
+      { seq: 3, type: "text_delta", text: "Next", step: 1, timestamp_ms: 300 },
+      { seq: 4, type: "reasoning_summary_delta", text: "Check", step: 2, timestamp_ms: 400 },
+      { seq: 5, type: "reasoning_summary_delta", text: "Verify", step: 3, timestamp_ms: 500 },
+      { seq: 6, type: "text_delta", text: "Done", step: 3, timestamp_ms: 600 },
+      { seq: 7, type: "run_completed", output: "Done", timestamp_ms: 700 },
+    ]);
+  });
+  const updates: ChatModelRunResult[] = [];
+  for await (const update of chatAdapter("session", () => {}).run({
+    messages: [{ role: "user", content: [{ type: "text", text: "Inspect" }], attachments: [] }],
+    abortSignal: new AbortController().signal,
+  } as never) as AsyncGenerator<ChatModelRunResult>)
+    updates.push(update);
+  const final = updates.at(-1)!;
+  assert.deepEqual(
+    final.content,
+    ["First", "Next", "Done"].map((text) => ({ type: "text", text })),
+  );
+  const timing = final.metadata?.custom?.kylerRun as {
+    thoughts: unknown[];
+    proseAt: Record<number, number>;
+  };
+  assert.deepEqual(timing.proseAt, { 1: 300, 2: 600 });
+  assert.deepEqual(timing.thoughts, [
+    { position: 1, startedAt: 200, finishedAt: 300, summary: "Review" },
+    { position: 2, startedAt: 400, finishedAt: 500, summary: "Check" },
+    { position: 2, startedAt: 500, finishedAt: 600, summary: "Verify" },
+  ]);
+});

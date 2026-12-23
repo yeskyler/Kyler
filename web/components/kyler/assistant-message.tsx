@@ -36,7 +36,9 @@ import {
 import { TooltipIconButton } from "@/components/assistant-ui/elements/tooltip-icon-button";
 import {
   executionBar,
-  progressLabel,
+  executionStages,
+  contextLabel,
+  toolAction,
   formatRunDuration,
   toolLabel,
 } from "@/lib/kyler/assistant-display";
@@ -142,7 +144,9 @@ function StandardActivityTool(props: ToolCallMessagePartProps) {
           aria-hidden
           className={`size-3.5 shrink-0 ${running || preparing ? "animate-spin motion-reduce:animate-none" : ""}`}
         />
-        <span className="min-w-0 flex-1 truncate font-medium">{label}</span>
+        <span className="min-w-0 flex-1 truncate font-medium">
+          {running || status === "Completed" ? toolAction(label, !running) : label}
+        </span>
         {patch && <PatchSummary result={patch} />}
         {elapsed && (
           <span className="ml-auto shrink-0 text-[10px] tabular-nums opacity-60">{elapsed}</span>
@@ -335,11 +339,13 @@ function ExecutionBar({
         disabled={!bar.expandable}
         className="flex min-h-8 w-full min-w-0 items-center gap-1.5 rounded text-left text-sm text-muted-foreground enabled:hover:text-foreground focus-visible:outline-ring sm:gap-2"
       >
-        <Icon
-          aria-hidden
-          className={`size-3.5 shrink-0 ${bar.waiting ? "text-amber-600" : running ? "motion-safe:animate-spin" : interrupted || bar.errors ? "text-destructive" : ""}`}
-        />
-        <span role="status" className="min-w-0 flex-1 truncate text-left" title={bar.label}>
+        {(running || interrupted || bar.errors > 0) && (
+          <Icon
+            aria-hidden
+            className={`size-3.5 shrink-0 ${bar.waiting ? "text-amber-600" : running ? "motion-safe:animate-spin" : interrupted || bar.errors ? "text-destructive" : ""}`}
+          />
+        )}
+        <span role="status" className="min-w-0 truncate text-left" title={bar.label}>
           <span key={bar.label} className="kyler-activity-label">
             {bar.label}
           </span>
@@ -347,22 +353,7 @@ function ExecutionBar({
         {bar.errors > 0 && (
           <span className="shrink-0 text-xs text-destructive">{bar.errors} failed</span>
         )}
-        {bar.count > 0 && (
-          <span className="shrink-0 text-xs tabular-nums">
-            {bar.count} {bar.count === 1 ? "tool call" : "tool calls"}
-          </span>
-        )}
-        {((running && run.startedAt !== undefined) ||
-          (interrupted && bar.elapsed !== undefined)) && (
-          <>
-            {bar.count > 0 && <span aria-hidden>·</span>}
-            {running && run.startedAt !== undefined ? (
-              <RunClock startedAt={run.startedAt} />
-            ) : (
-              <span className="text-xs tabular-nums">{formatRunDuration(bar.elapsed ?? 0)}</span>
-            )}
-          </>
-        )}
+        {running && run.startedAt !== undefined && <RunClock startedAt={run.startedAt} />}
         {bar.expandable && (
           <ChevronDownIcon
             aria-hidden
@@ -373,6 +364,11 @@ function ExecutionBar({
       <CollapsibleContent>
         {open && (
           <div className="my-1 ml-1.5 min-w-0 space-y-1 border-l pl-3 text-xs leading-5 text-muted-foreground">
+            {bar.count > 0 && (
+              <div className="px-1.5 py-1 tabular-nums">
+                {bar.count} {bar.count === 1 ? "tool call" : "tool calls"}
+              </div>
+            )}
             {bar.details.map((item, i) => {
               if (item.kind === "part") {
                 const index = item.index;
@@ -411,32 +407,37 @@ function ExecutionBar({
                   : run.progress?.operation === "thinking");
               const title =
                 item.kind === "context"
-                  ? progressLabel(item.record.progress)?.replace(
-                      "Preparing context",
-                      live
-                        ? "Preparing context"
-                        : finishedAt === undefined
-                          ? "Context preparation"
-                          : "Prepared context",
-                    )
+                  ? contextLabel(item.record, live)
                   : live
                     ? "Thinking"
                     : "Thought";
-              return (
-                <div key={item.kind + i} className="px-1.5 py-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span>{title}</span>
-                    {elapsed !== undefined && (
-                      <span className="shrink-0 tabular-nums">
-                        {elapsed < 1000 ? "<1s" : formatRunDuration(elapsed)}
-                      </span>
-                    )}
-                  </div>
-                  {item.kind === "thought" && item.record.summary.trim() && (
+              const timing =
+                elapsed === undefined ? null : (
+                  <span className="shrink-0 tabular-nums">
+                    {elapsed < 1000 ? "<1s" : formatRunDuration(elapsed)}
+                  </span>
+                );
+              if (item.kind === "thought" && !live && item.record.summary.trim()) {
+                return (
+                  <details key={item.kind + i} className="group/summary px-1.5 py-1">
+                    <summary className="flex cursor-pointer list-none items-center gap-2 hover:text-foreground [&::-webkit-details-marker]:hidden">
+                      {title}
+                      {timing}
+                      <ChevronDownIcon
+                        aria-hidden
+                        className="size-3.5 group-open/summary:rotate-180"
+                      />
+                    </summary>
                     <p className="mt-1 max-h-48 overflow-y-auto whitespace-pre-wrap break-words">
                       {item.record.summary}
                     </p>
-                  )}
+                  </details>
+                );
+              }
+              return (
+                <div key={item.kind + i} className="flex items-center gap-2 px-1.5 py-1">
+                  <span>{title}</span>
+                  {timing}
                 </div>
               );
             })}
@@ -455,43 +456,52 @@ export function AssistantMessage() {
   if (message.role !== "assistant") return null;
   const run = (message.metadata.custom.kylerRun as RunPresentation | undefined) ?? {};
   const interrupted = message.status?.type === "incomplete";
-  const bar = executionBar(message.content, run, {
+  const stages = executionStages(message.content, run, {
     running,
     question: !!pendingQuestion,
     interrupted,
     cancelled: interrupted && message.status.reason === "cancelled",
     history: message.metadata.custom.historyStatus,
   });
-  const onlyCompaction = bar.onlyCompaction && !interrupted;
+  const onlyCompaction = stages.length === 1 && stages[0].bar.onlyCompaction && !interrupted;
   return (
     <MessagePrimitive.Root
       className="min-w-0 px-2 text-base leading-7 text-foreground"
       data-role="assistant"
     >
-      {onlyCompaction ? (
-        message.content.map((part, index) =>
-          part.type === "data" && isCompactionPart(part) ? (
-            <CompactionSeparator key={part.id ?? index} compaction={part.data as Compaction} />
-          ) : null,
-        )
-      ) : (
-        <ExecutionBar
-          bar={bar}
-          parts={message.content}
-          run={run}
-          running={running}
-          interrupted={interrupted}
-        />
-      )}
-      <div className="min-w-0 space-y-2">
-        {bar.body.map((index) => (
-          <div
-            key={index}
-            className="kyler-answer min-w-0 break-words"
-            data-streaming={running && index === message.content.length - 1}
-            aria-label="Assistant response"
-          >
-            <MessagePrimitive.PartByIndex index={index} components={components} />
+      <div className="min-w-0 space-y-3">
+        {stages.map((stage) => (
+          <div key={stage.start} className="min-w-0 space-y-2">
+            {stage.bar.onlyCompaction && !stage.interrupted ? (
+              stage.bar.details.map((item) => {
+                if (item.kind !== "part") return null;
+                const part = message.content[item.index];
+                return part.type === "data" && isCompactionPart(part) ? (
+                  <CompactionSeparator
+                    key={part.id ?? item.index}
+                    compaction={part.data as Compaction}
+                  />
+                ) : null;
+              })
+            ) : (
+              <ExecutionBar
+                bar={stage.bar}
+                parts={message.content}
+                run={stage.run}
+                running={stage.running}
+                interrupted={stage.interrupted}
+              />
+            )}
+            {stage.bar.body.map((index) => (
+              <div
+                key={index}
+                className="kyler-answer min-w-0 break-words"
+                data-streaming={running && stage.last && index === message.content.length - 1}
+                aria-label="Assistant response"
+              >
+                <MessagePrimitive.PartByIndex index={index} components={components} />
+              </div>
+            ))}
           </div>
         ))}
       </div>

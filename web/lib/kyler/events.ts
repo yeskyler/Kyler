@@ -19,6 +19,7 @@ export type ContextRecord = {
   finishedAt?: number;
 };
 export type RunPresentation = {
+  proseAt?: Record<number, number>;
   startedAt?: number;
   finishedAt?: number;
   progress?: ExecutionProgress;

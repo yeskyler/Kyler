@@ -3,6 +3,9 @@ import test from "node:test";
 import type { ThreadAssistantMessagePart } from "@assistant-ui/react";
 import {
   executionBar,
+  executionStages,
+  contextLabel,
+  toolAction,
   latestDisplayPlan,
   activeDisplayPlan,
   isVisibleMessagePart,
@@ -333,4 +336,113 @@ test("plain answers hide the bar, private thinking only shows a duration, and st
   );
   assert.equal(stopped.label, "Stopped");
   assert.equal(stopped.errors, 1);
+});
+
+test("continuous work stays together and subsequent prose keeps original part indices", () => {
+  const done = { ...tool, result: "ok" };
+  const stages = executionStages(
+    [done, done, text("First"), done, text("Answer")],
+    {
+      thoughts: [
+        { position: 0, startedAt: 0, finishedAt: 1000, summary: "Plan" },
+        { position: 1, startedAt: 3000, finishedAt: 5000, summary: "Review" },
+        { position: 3, startedAt: 6000, finishedAt: 10000, summary: "Verify" },
+      ],
+      proseAt: { 2: 5500, 4: 13000 },
+      contexts: [0, 3].map((position) => ({
+        position,
+        startedAt: position === 0 ? 0 : 6000,
+        progress: { operation: "prepare_context" as const, tools: 3, skills: 1 },
+      })),
+    },
+    { running: false },
+  );
+  assert.deepEqual(
+    stages.map(({ start, bar }) => [start, bar.label, bar.count, bar.body]),
+    [
+      [0, "Worked for 5s", 2, [2]],
+      [3, "Worked for 7s", 1, [4]],
+    ],
+  );
+  assert.deepEqual(
+    stages.map(({ bar }) => bar.details.map((d) => (d.kind === "part" ? d.index : d.kind))),
+    [
+      ["context", "thought", 0, "thought", 1],
+      ["context", "thought", 3],
+    ],
+  );
+});
+
+test("a trailing thought starts a live stage without changing earlier text", () => {
+  const parts = [text("Checking")];
+  const thoughts = [{ position: 1, summary: "Review", startedAt: 100 }];
+  const stages = executionStages(
+    parts,
+    { thoughts, progress: { operation: "thinking" } },
+    { running: true },
+  );
+  assert.deepEqual(
+    stages.map(({ bar, running }) => [bar.label, bar.body, running]),
+    [
+      [undefined, [0], false],
+      ["Thinking", [], true],
+    ],
+  );
+  const replay = executionStages(
+    [...parts, text("Done")],
+    { thoughts: [{ position: 1, summary: "Review" }] },
+    { running: false },
+  );
+  assert.deepEqual(
+    replay.map(({ bar }) => [bar.label, bar.body]),
+    [
+      [undefined, [0]],
+      ["Thought", [1]],
+    ],
+  );
+});
+
+test("setup uses one live label and stays out of plain answers", () => {
+  const context = {
+    position: 0,
+    startedAt: 0,
+    finishedAt: 300,
+    progress: { operation: "prepare_context" as const, tools: 2, skills: 1 },
+  };
+  for (const operation of [
+    "request_model",
+    "prepare_tools",
+    "discover_skills",
+    "thinking",
+  ] as const)
+    assert.equal(
+      executionBar([], { progress: { operation } }, { running: true }).label,
+      "Thinking",
+    );
+  assert.equal(
+    executionBar([], { progress: context.progress }, { running: true }).label,
+    "Thinking",
+  );
+  assert.equal(
+    executionStages([text("Hello")], { contexts: [context] }, { running: false })[0].bar.label,
+    undefined,
+  );
+  assert.equal(contextLabel(context, false), "Reviewed context · 2 tools · 1 available skill");
+  assert.equal(toolAction("read_file · README.md", true), "Read README.md");
+  assert.equal(toolAction("web_search"), "Searching the web");
+});
+
+test("writing time is excluded from work and terminal errors use the stop time", () => {
+  const parts = [{ ...tool, result: "ok" }, text("Answer")];
+  const run = { startedAt: 1000, proseAt: { 1: 5000 }, finishedAt: 11000 };
+  for (const running of [true, false])
+    assert.equal(
+      executionStages(parts, run, { running })[0].bar.label,
+      running ? "Writing" : "Worked for 4s",
+    );
+  for (const cancelled of [true, false])
+    assert.equal(
+      executionStages(parts, run, { running: false, interrupted: true, cancelled })[0].bar.label,
+      cancelled ? "Stopped after 10s" : "Failed after 10s",
+    );
 });

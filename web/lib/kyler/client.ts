@@ -240,6 +240,8 @@ export function chatAdapter(
       let progress: KylerEvent["progress"];
       let contexts: ContextRecord[] = [];
       let thoughts: Thought[] = [];
+      let proseAt: Record<number, number> | undefined;
+      let thoughtStep: number | undefined;
       const finishThought = (at = Date.now()) => {
         const current = thoughts.at(-1);
         if (current && current.finishedAt === undefined) {
@@ -290,6 +292,7 @@ export function chatAdapter(
             kylerRun: {
               startedAt,
               finishedAt,
+              ...(proseAt && { proseAt }),
               ...(contexts.length ? { contexts } : {}),
               ...(thoughts.length ? { thoughts } : {}),
               ...(progress && !finishedAt ? { progress } : {}),
@@ -329,7 +332,11 @@ export function chatAdapter(
             event.type === "reasoning_delta" ||
             (event.type === "execution_progress" && event.progress?.operation === "thinking")
           ) {
+            if (event.step !== undefined && thoughtStep !== undefined && thoughtStep !== event.step)
+              finishThought(event.timestamp_ms);
             const current = thoughts.at(-1);
+            if (!current || current.finishedAt !== undefined) thoughtStep = event.step;
+            else thoughtStep ??= event.step;
             const text = summary ? (event.text ?? "") : "";
             if (!current || current.finishedAt !== undefined) {
               thoughts = [
@@ -404,12 +411,25 @@ export function chatAdapter(
               responded = true;
             }
             const tail = content.at(-1);
-            if (tail?.type === "text" && event.step === step)
+            if (
+              tail?.type === "text" &&
+              event.step === step &&
+              thoughts.at(-1)?.position !== content.length &&
+              contexts.at(-1)?.position !== content.length
+            )
               content[content.length - 1] = {
                 type: "text",
                 text: tail.text + (event.text ?? ""),
               };
             else content.push({ type: "text", text: event.text ?? "" });
+            const index = content.length - 1;
+            if (
+              index > 0 &&
+              event.timestamp_ms !== undefined &&
+              event.text?.trim() &&
+              proseAt?.[index] === undefined
+            )
+              proseAt = { ...proseAt, [index]: event.timestamp_ms };
             step = event.step;
             yield update();
           } else if (
@@ -571,6 +591,7 @@ export function chatAdapter(
               responded = true;
             }
             if (replayGap && output?.trim()) {
+              proseAt = undefined;
               for (let index = content.length - 1; index >= 0; index--)
                 if (content[index].type === "text") content.splice(index, 1);
             }

@@ -1,4 +1,4 @@
-import type { ExecutionProgress, RunPresentation, Thought, ContextRecord } from "./events.ts";
+import type { RunPresentation, Thought, ContextRecord } from "./events.ts";
 import { isSubagentPart } from "./subagents.ts";
 import { isCompactionPart } from "./compaction.ts";
 import type { ThreadAssistantMessagePart } from "@assistant-ui/react";
@@ -50,25 +50,16 @@ export function partitionAssistantParts(parts: readonly ThreadAssistantMessagePa
   return { process, answer };
 }
 
-export function progressLabel(progress?: ExecutionProgress) {
-  switch (progress?.operation) {
-    case "prepare_tools":
-      return "Preparing tools";
-    case "discover_skills":
-      return "Loading skill catalog";
-    case "prepare_context":
-      return [
-        "Preparing context",
-        progress.tools + (progress.tools === 1 ? " tool" : " tools"),
-        progress.skills == null
-          ? null
-          : progress.skills + (progress.skills === 1 ? " available skill" : " available skills"),
-      ]
-        .filter(Boolean)
-        .join(" · ");
-    case "request_model":
-      return "Requesting model";
-  }
+export function contextLabel({ progress, finishedAt }: ContextRecord, live: boolean) {
+  return [
+    live ? "Reviewing context" : finishedAt === undefined ? "Context review" : "Reviewed context",
+    progress.tools + (progress.tools === 1 ? " tool" : " tools"),
+    progress.skills == null
+      ? null
+      : progress.skills + (progress.skills === 1 ? " available skill" : " available skills"),
+  ]
+    .filter(Boolean)
+    .join(" · ");
 }
 
 export function formatRunDuration(milliseconds: number) {
@@ -210,26 +201,29 @@ type ExecutionDetail =
   | { kind: "thought"; record: Thought }
   | { kind: "part"; index: number };
 
-function activeToolLabel(label: string) {
+export function toolAction(label: string, done = false) {
   const [name, ...rest] = label.split(" · ");
   const target = rest.join(" · ");
   switch (name) {
     case "read_file":
-      return "Reading " + (target || "file");
+      return (done ? "Read " : "Reading ") + (target || "file");
     case "list_dir":
-      return "Browsing " + (target || "directory");
+      return (done ? "Browsed " : "Browsing ") + (target || "directory");
     case "grep_files":
-      return "Searching " + (target || "code");
+      return (done ? "Searched " : "Searching ") + (target || "code");
     case "load_skill":
-      return target ? "Loading " + target + " skill" : "Loading skill";
+      return (done ? "Loaded " : "Loading ") + (target ? target + " skill" : "skill");
     case "run_command":
-      return "Running " + (target || "command");
+      return (done ? "Ran " : "Running ") + (target || "command");
     case "apply_patch":
-      return "Editing files";
+      return done ? "Edited files" : "Editing files";
     case "view_image":
-      return "Viewing " + (target || "image");
+      return (done ? "Viewed " : "Viewing ") + (target || "image");
+    case "web_search":
+    case "search_web":
+      return done ? "Searched the web" : "Searching the web";
     default:
-      return "Running " + label;
+      return (done ? "Ran " : "Running ") + label;
   }
 }
 
@@ -300,35 +294,129 @@ export function executionBar(
   const duration = (ms: number) => (ms < 1000 ? "<1s" : formatRunDuration(ms));
   function status() {
     if (!state.running) {
-      if (state.history === "unknown") return hasWork ? "History" : undefined;
-      if (state.history === "running") return "Working";
-      if (state.cancelled) return "Stopped";
-      if (state.interrupted) return "Interrupted";
-      if (!hasWork) return;
-      if (onlyThought) {
-        const t = thoughts[0];
-        return t.startedAt !== undefined && t.finishedAt !== undefined
-          ? "Thought for " + duration(t.finishedAt - t.startedAt)
-          : "Reasoning summary";
+      if (state.cancelled || state.interrupted) {
+        const outcome = state.cancelled ? "Stopped" : "Failed";
+        return elapsed === undefined ? outcome : outcome + " after " + duration(elapsed);
       }
-      return elapsed === undefined ? "Completed" : "Worked for " + duration(elapsed);
+      if (state.history === "running") return "Working";
+      if (!hasWork) return;
+      if (!details.some((row) => row.kind === "part")) {
+        let total = 0;
+        for (const thought of thoughts) {
+          if (thought.startedAt === undefined || thought.finishedAt === undefined) return "Thought";
+          total += Math.max(0, thought.finishedAt - thought.startedAt);
+        }
+        return "Thought for " + duration(total);
+      }
+      return elapsed === undefined ? "Worked" : "Worked for " + duration(elapsed);
     }
     if (tools.approval) return "Waiting for approval";
     if (state.question) return "Waiting for input";
-    if (compact) return "Compacting context…";
-    if (tools.active.length === 1) return activeToolLabel(tools.active[0].label);
+    if (compact) return "Summarizing conversation";
+    if (tools.active.length === 1) return toolAction(tools.active[0].label);
     if (tools.active.length > 1) return "Running " + tools.active.length + " tools";
-    if (run.progress?.operation === "thinking") return "Thinking";
-    if (run.progress?.operation === "prepare_context") return "Preparing context…";
-    if (run.progress) return progressLabel(run.progress);
+    if (run.progress) return "Thinking";
     if (subagent) return "Running subagent";
     if (!hasWork && answer.length) return;
     const activity = runningActivity(parts, tools);
-    return activity === "Writing" || activity === "Thinking" ? activity : activity + "…";
+    return activity === "Working" || activity === "Preparing tools" ? "Thinking" : activity;
   }
   const label = status();
   const expandable = details.some(
     (row) => row.kind !== "thought" || row.record.summary.trim() || !onlyThought,
   );
   return { body, details, count, errors, label, waiting, elapsed, onlyCompaction, expandable };
+}
+
+// An activity starts a new stage only after visible assistant prose. A position
+// is an insertion point before a part, including the end of a streaming message.
+export function executionStages(
+  parts: readonly ThreadAssistantMessagePart[],
+  run: RunPresentation,
+  state: Parameters<typeof executionBar>[2],
+) {
+  type Stage = { start: number; thoughts: Thought[]; contexts: ContextRecord[] };
+  const stages: Stage[] = [{ start: 0, thoughts: [], contexts: [] }];
+  let stage = stages[0];
+  let hasText = false;
+  const thoughts = run.thoughts ?? [];
+  const contexts = run.contexts ?? [];
+  let t = 0,
+    c = 0;
+  const compact = parts.some(isCompactionPart);
+  for (let index = 0; index <= parts.length; index++) {
+    const part = parts[index];
+    const tail = index === parts.length;
+    const hasThought = t < thoughts.length && (tail || (thoughts[t].position ?? 0) <= index);
+    const hasContext = c < contexts.length && (tail || contexts[c].position <= index);
+    const pending = tail && state.running && (run.progress || state.question);
+    if (
+      hasText &&
+      (hasThought ||
+        hasContext ||
+        pending ||
+        part?.type === "tool-call" ||
+        (part && (isCompactionPart(part) || isSubagentPart(part))))
+    ) {
+      stage = { start: index, thoughts: [], contexts: [] };
+      stages.push(stage);
+      hasText = false;
+    }
+    while (t < thoughts.length && (tail || (thoughts[t].position ?? 0) <= index)) {
+      stage.thoughts.push({ ...thoughts[t++], position: index - stage.start });
+    }
+    while (c < contexts.length && (tail || contexts[c].position <= index)) {
+      stage.contexts.push({ ...contexts[c++], position: index - stage.start });
+    }
+    if (
+      part?.type === "text" &&
+      part.text.trim() &&
+      !(compact && part.text.trim() === "Conversation history compacted.")
+    )
+      hasText = true;
+  }
+  return stages.map(({ start, thoughts, contexts }, i) => {
+    const last = i === stages.length - 1;
+    const local = parts.slice(start, stages[i + 1]?.start);
+    const times = [thoughts[0]?.startedAt, contexts[0]?.startedAt];
+    const ends = [thoughts.at(-1)?.finishedAt, contexts.at(-1)?.finishedAt];
+    for (const part of local) {
+      if (part.type !== "tool-call") continue;
+      const meta = part.providerMetadata?.kyler;
+      if (typeof meta?.startedAt === "number") times.push(meta.startedAt);
+      if (typeof meta?.finishedAt === "number") ends.push(meta.finishedAt);
+    }
+    const starts = times.filter((v): v is number => v !== undefined);
+    const finishes = ends.filter((v): v is number => v !== undefined);
+    const prose = local.findIndex((p) => p.type === "text" && p.text.trim());
+    const interrupted = last && !!state.interrupted;
+    const active =
+      last && state.running && (prose < 0 || !!state.question || liveTools(local).approval);
+    const proseAt = prose < 0 ? undefined : run.proseAt?.[start + prose];
+    const stageRun: RunPresentation = {
+      thoughts,
+      contexts,
+      progress: last ? run.progress : undefined,
+      startedAt:
+        (i === 0 ? run.startedAt : undefined) ?? (starts.length ? Math.min(...starts) : undefined),
+      finishedAt: interrupted
+        ? run.finishedAt
+        : (proseAt ??
+          (last && prose < 0 ? run.finishedAt : undefined) ??
+          (finishes.length ? Math.max(...finishes) : undefined)),
+    };
+    const bar = executionBar(local, stageRun, {
+      running: active,
+      question: last && state.question,
+      interrupted,
+      cancelled: last && state.cancelled,
+      history: last ? state.history : undefined,
+    });
+    if (last && state.running && !active) bar.label = "Writing";
+    bar.body = bar.body.map((index) => index + start);
+    bar.details = bar.details.map((d) =>
+      d.kind === "part" ? { ...d, index: d.index + start } : d,
+    );
+    return { start, bar, run: stageRun, running: active, interrupted, last };
+  });
 }
