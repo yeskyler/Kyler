@@ -1,8 +1,12 @@
 # Changelog
 
-## 0.0.2 — Unreleased
+## 0.1.0 — 2026-12-23
 
 ### Added
+
+- Editable default skills and reviewed skill drafts derived from session history.
+- Collapsible execution stages, public reasoning summaries and live context, memory and rollout dashboards.
+- Provider health reporting independent of model discovery.
 
 - QQ Bot WebSocket delivery with heartbeat monitoring, reconnect/resume, and private-message pairing.
 - Independent provider model selection and defaults in Web Settings and CLI setup.
