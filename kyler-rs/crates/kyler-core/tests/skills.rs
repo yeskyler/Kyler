@@ -247,13 +247,18 @@ async fn builtins_are_embedded_enabled_and_follow_override_precedence() {
         .into_iter()
         .filter(|info| info.source == SkillSource::Builtin)
         .collect();
-    assert_eq!(builtin.len(), 3);
+    assert_eq!(builtin.len(), 4);
     assert!(
         builtin
             .iter()
             .all(|p| p.source == SkillSource::Builtin && p.status == SkillStatus::Enabled)
     );
-    for name in ["review-agent", "skill-creator", "skill-installer"] {
+    for name in [
+        "review-agent",
+        "skill-creator",
+        "skill-installer",
+        "skill-distiller",
+    ] {
         assert!(!settings.user_directory.join(name).exists());
     }
     let snapshot = manager.snapshot(None).await.unwrap();

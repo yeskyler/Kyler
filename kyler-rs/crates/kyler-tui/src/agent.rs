@@ -203,6 +203,7 @@ impl AgentHandle {
             }
             .input(),
             "/memory" => SessionCommand::Memory.input(),
+            "/distill" => SessionCommand::Distill.input(),
             _ => text,
         };
         let run = thread
@@ -331,6 +332,64 @@ impl AgentHandle {
             }
             None => Ok(Vec::new()),
         }
+    }
+    pub async fn review_draft(
+        &self,
+        id: &str,
+        after: Option<String>,
+        decision: Option<(String, String, bool)>,
+    ) -> Result<Option<SkillDraftDetails>> {
+        let thread = self.thread(id).await?;
+        let agent = thread.agent();
+        let manager = agent.skill_manager().context("Skills are disabled")?;
+        let scope = thread.session().await.workspace_scope();
+        let mut drafts = manager.drafts().await?;
+        if let Some(after) = after {
+            drafts.sort_by_key(|draft| draft.name <= after);
+        }
+        for summary in drafts {
+            if decision
+                .as_ref()
+                .is_some_and(|(name, _, _)| name != &summary.name)
+                || manager.draft_review_status(&summary.fingerprint).await?
+                    != SkillDraftReviewStatus::Pending
+            {
+                continue;
+            }
+            let draft = manager.draft_details(&summary.name).await?;
+            if draft.info.fingerprint != summary.fingerprint {
+                continue;
+            }
+            let Some(raw) = draft.files.get("references/learning-source.json") else {
+                continue;
+            };
+            let Ok(source) = serde_json::from_str::<serde_json::Value>(raw) else {
+                continue;
+            };
+            if source["created_by_session"] != id
+                || !source["sources"].as_array().is_some_and(|items| {
+                    (1..=16).contains(&items.len()) && items.iter().all(|s| s["scope"] == scope)
+                })
+            {
+                continue;
+            }
+            if let Some((name, fp, install)) = &decision {
+                anyhow::ensure!(
+                    fp == &summary.fingerprint,
+                    "Draft changed. Review the latest version."
+                );
+                if *install {
+                    let installed = source["installed_fingerprint"].as_str().map(str::to_owned);
+                    manager.publish_draft(name, fp, installed).await?;
+                } else {
+                    manager.discard_draft(name, fp).await?;
+                }
+                return Ok(None);
+            }
+            return Ok(Some(draft));
+        }
+        anyhow::ensure!(decision.is_none(), "Draft unavailable or changed.");
+        Ok(None)
     }
     pub async fn skill_details(&self, id: &str, skill: &str) -> Result<SkillDetails> {
         let thread = self.thread(id).await?;

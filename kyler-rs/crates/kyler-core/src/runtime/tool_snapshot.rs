@@ -94,10 +94,22 @@ impl Agent {
             });
             let mut tools = agent.toolbox.as_ref().clone();
             if manager.settings.enabled && !read_only {
-                for name in ["save_skill", "install_skill"] {
+                for name in ["save_skill", "install_skill", "distill_skill"] {
                     anyhow::ensure!(
                         !tools.contains_key(name),
                         "reserved skill tool name conflicts with a configured tool"
+                    );
+                }
+                if let Some(store) = &self.session_store
+                    && snapshot.available.contains_key("skill-distiller")
+                {
+                    tools.insert(
+                        "distill_skill".into(),
+                        Arc::new(crate::tools::distill_skill::DistillSkillTool {
+                            manager: manager.clone(),
+                            store: store.clone(),
+                            snapshot: snapshot.clone(),
+                        }),
                     );
                 }
                 tools.insert(

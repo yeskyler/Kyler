@@ -4,6 +4,7 @@ pub mod attachment;
 pub mod cancel_task;
 mod context;
 pub mod delegate_task;
+pub(crate) mod distill_skill;
 pub mod exec_command;
 pub mod grep_files;
 pub mod install_skill;

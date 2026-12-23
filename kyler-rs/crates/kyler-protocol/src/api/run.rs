@@ -25,6 +25,7 @@ pub enum SessionCommand {
     Compact,
     Review { target: crate::review::ReviewTarget },
     Memory,
+    Distill,
 }
 
 impl SessionCommand {
@@ -35,7 +36,8 @@ impl SessionCommand {
                 let review = serde_json::json!({"target": target});
                 format!("Perform an independent read-only code review. Delegate using agent=review and review={review}. Wait for the review report and summarize actionable findings and coverage limitations. Do not modify files.")
             }
-            Self::Memory => "Review the committed history of this session for durable facts, explicit user preferences, and reusable procedures. Delegate using agent=memory and wait for the result. Save only candidates and draft any supported reusable workflows for review.".into(),
+            Self::Memory => "Review the committed history of this session for durable facts, explicit user preferences, and lessons. Delegate using agent=memory and wait for the result. Save only candidates.".into(),
+            Self::Distill => "Use $skill-distiller to extract a verified, reusable workflow from this session’s committed rollout. Draft a new or improved user skill for review only. If no workflow qualifies, explain why. Do not use Memory.".into(),
         }
     }
 }

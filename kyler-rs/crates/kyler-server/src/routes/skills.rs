@@ -9,7 +9,7 @@ use axum::{
     http::StatusCode,
 };
 
-use kyler_core::{Agent, memory::MemoryStore};
+use kyler_core::Agent;
 use kyler_protocol::api::skills::{
     DiscardDraftRequest, DraftReviewDetails, DraftReviewPage, PublishDraftRequest,
     SaveSkillRequest, SkillAction, SkillActionRequest, SkillDetails, SkillDraftDetails,
@@ -129,7 +129,7 @@ async fn draft_binding(state: &AppState, id: &str) -> Result<(String, Agent), Ap
     valid_id(id)?;
     let session = state.runs.store.load(id).await.map_err(ApiError::storage)?;
     Ok((
-        MemoryStore::scope(&session),
+        session.workspace_scope(),
         state.runs.agent_for_session(&session)?,
     ))
 }

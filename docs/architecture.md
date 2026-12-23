@@ -507,7 +507,7 @@ first-version limits.
 
 Memory candidates and active facts remain in the existing scoped file store.
 Core binds provenance to the current session/execution, filters context retrieval
-by lifecycle/expiry and builds skill drafts from exact source revisions.
+by lifecycle and expiry, and builds skill drafts independently from committed Rollout events.
 `kyler-skills` owns hidden draft validation and exact-fingerprint publication.
 The local `learning` CLI and authenticated session-bound Memory/Skills APIs provide
 explicit review. Web integrates review into its Memory page and Skills library; neither the memory

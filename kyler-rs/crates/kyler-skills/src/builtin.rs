@@ -14,6 +14,10 @@ struct BuiltinSkill {
 
 const SKILLS: &[BuiltinSkill] = &[
     BuiltinSkill {
+        name: "skill-distiller",
+        files: &[("SKILL.md", include_str!("builtin/skill-distiller/SKILL.md"))],
+    },
+    BuiltinSkill {
         name: "review-agent",
         files: &[
             ("SKILL.md", include_str!("builtin/review-agent/SKILL.md")),

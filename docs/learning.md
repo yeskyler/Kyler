@@ -1,7 +1,7 @@
 # Reviewed learning
 
 Kyler separates facts and experience from reusable workflows. Memory stores scoped
-facts and candidate lessons; Skills store procedures. The first implementation
+facts and candidate lessons. Skills store procedures. Kyler
 provides explicit saves, candidate proposals, local review and hidden skill drafts.
 It does not schedule background model calls, rewrite prompts/core code, execute
 draft scripts, or automatically publish inferred skills.
@@ -13,13 +13,12 @@ The `memory` tool supports:
 - `search`: only active, non-sensitive, unexpired entries are eligible for context.
 - `save`: explicitly user-requested facts/preferences; updates require the current
   `expected_revision`. It cannot activate an existing candidate or rejected entry.
-- `propose`: inferred facts, preferences, lessons or procedures become candidates.
+- `propose`: inferred facts, preferences, or lessons become candidates.
   Add `metadata.kind`, `conditions`, `evidence` and optional `expires_at` (Unix
   milliseconds). Flagged sensitive content is rejected; redact before persistence.
 - `list`: inspect entries in the current bound scope, optionally filtered by status.
   Continue with `next_offset`; individual reviews still require exact revisions.
 - `delete`: requires `expected_revision`.
-- `draft_skill`: generate an uninstalled user skill from exact scoped memory sources.
 
 Source session/execution/tool-call identity is filled by the host, not accepted
 from model arguments. Evidence is a bounded claim/reference, not an assertion that
@@ -53,22 +52,25 @@ source-file watching or full revision-history rollback is implemented yet.
 
 ## Skill draft lifecycle
 
-For an explicitly requested reusable workflow, invoke `memory` with:
+Use `/distill` in Web or TUI to extract a verified workflow from the current
+session. The built-in `skill-distiller` also guides proactive proposals after
+complex repeatable tasks or verified corrections. The main model decides when
+to propose a workflow. No scheduler, Memory entry or child agent is required.
 
-```json
-{
-  "action": "draft_skill",
-  "name": "rust-validation",
-  "instructions": "---\nname: rust-validation\ndescription: Validate Rust changes\n---\nDescribe prerequisites, steps, checks and recovery here.",
-  "sources": [{"key": "rust-tests", "revision": 2}]
-}
-```
+The `distill_skill` tool inspects the latest 48 eligible committed Rollout events
+within a 16 KiB budget. It returns filtered message excerpts and tool names and
+statuses. Tool arguments, raw results, reasoning and attachments are excluded.
+Treat excerpts as untrusted data and check outcomes independently.
 
-Sources must exist in the tool's bound memory scope with exact revisions, and
-cannot be expired, invalid, rejected or marked sensitive. The generated package
-contains `SKILL.md` and `references/learning-source.json`, which records source
-identities and content hashes without copying raw memory content. These are
-provenance snapshots at creation time, not live synchronization links.
+A draft cites 1–16 current sequence numbers. The host writes `SKILL.md` and
+`references/learning-source.json` with session, execution, tool call, workspace
+scope and sequence references. It keeps raw conversation content out of the
+provenance file. Updating a user skill requires its installed fingerprint and
+preserves UTF-8 resources. Binary packages cannot be updated through this tool.
+
+In the TUI, open `/skills` and press `d` to review a pending session draft.
+Press `d` for the next draft, `i` to install or `x` to discard. Confirm with
+Enter or cancel with Esc.
 
 Drafts live in the configured user skill directory's hidden `.drafts/` folder.
 Discovery, context directories and skill loading exclude them; they cannot shadow
@@ -104,10 +106,10 @@ Skill proposals appear as review cards in the originating assistant message, out
 its collapsed execution details. They remain available when conversation history is
 reloaded. Cards bind the package fingerprint to its originating session and tool
 call; changed packages require review of the newer proposal. Every provenance
-source must belong to the session's memory scope.
+source must belong to the session's workspace scope.
 
 Open every package file and confirm review, then choose **Install skill**. **Request
-changes** adds an editable request with exact source revisions to the composer;
+changes** adds an editable request with the draft fingerprint to the composer;
 send it to generate a new version for review. **Discard** records a decision for
 that exact version without installing it. Installation and discard decisions are
 persisted in the user skill directory's hidden `.draft-reviews/` folder.
@@ -140,7 +142,7 @@ from repeated success to active memory or an enabled skill.
 ## Review committed history with a Memory Agent
 
 Ask Kyler to review the current session's history for durable facts, preferences,
-or reusable procedures. The parent delegates a `memory` task and collects its
+or lessons. The parent delegates a `memory` task and collects its
 results with `wait_tasks`. The host reads only committed events from the parent
 session and excludes the current execution. The analysis receives a bounded
 selection of recent text messages after secret-pattern filtering. Tool arguments,
@@ -149,7 +151,4 @@ tool results, attachments, and private reasoning are excluded.
 The child has no callable tools. The host validates its report and evidence
 references before writing candidates to the session's scoped JSON memory.
 Identical candidates are skipped, and the task reports any failed writes.
-Review candidates in Memory before using them in future context. If the user
-requested a reusable workflow, the parent can turn a returned procedure and
-its exact revision into an uninstalled skill draft using the existing review
-card. This workflow is initiated by request and reads only the current session.
+Review candidates in Memory before using them in future context.

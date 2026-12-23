@@ -47,6 +47,7 @@ pub enum Event {
     McpError(String),
     Skills(Vec<SkillInfo>),
     SkillDetails(SkillDetails),
+    Draft(Option<kyler_protocol::api::skills::SkillDraftDetails>),
     SkillsError(String),
     Accepted(String),
     Stream(AgentEvent),

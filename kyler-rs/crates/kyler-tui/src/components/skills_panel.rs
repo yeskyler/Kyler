@@ -19,6 +19,8 @@ use kyler_protocol::api::skills::{SkillAction, SkillSource, SkillStatus};
 pub fn open(state: &mut State, effects: &mut Effects, client: &AgentHandle, send: &Sender) {
     state.open_panel(Panel::Skills);
     state.skill_details = None;
+    state.skill_draft = None;
+    state.draft_install = None;
     state.skills_error = None;
     state.skills_scroll = 0;
     if let Some(session) = state.session.clone() {
@@ -41,6 +43,64 @@ pub fn handle_key(
     client: &AgentHandle,
     send: &Sender,
 ) {
+    if state.skill_draft.is_some()
+        || (key.code == KeyCode::Char('d') && state.skill_details.is_none() && !state.skills_busy)
+    {
+        let Some(session) = state.session.clone() else {
+            return;
+        };
+        let draft = state.skill_draft.as_ref();
+        match key.code {
+            KeyCode::Esc => {
+                if state.draft_install.take().is_none() {
+                    state.skill_draft = None;
+                    state.skills_scroll = 0;
+                }
+            }
+            KeyCode::Up => state.skills_scroll = state.skills_scroll.saturating_sub(1),
+            KeyCode::Down => state.skills_scroll += 1,
+            KeyCode::PageUp => state.skills_scroll = state.skills_scroll.saturating_sub(8),
+            KeyCode::PageDown => state.skills_scroll += 8,
+            KeyCode::Char('i' | 'x') if draft.is_some() => {
+                state.draft_install = Some(key.code == KeyCode::Char('i'))
+            }
+            KeyCode::Enter if state.draft_install.is_some() => {
+                if let Some(d) = draft {
+                    let decision = (
+                        d.info.name.clone(),
+                        d.info.fingerprint.clone(),
+                        state.draft_install.take().unwrap(),
+                    );
+                    state.skill_draft = None;
+                    state.skills_busy = true;
+                    effects.review_draft(
+                        client.clone(),
+                        session,
+                        state.generation,
+                        send.clone(),
+                        None,
+                        Some(decision),
+                    );
+                }
+            }
+            KeyCode::Char('d') => {
+                state.skills_busy = true;
+                let after = draft.map(|d| d.info.name.clone());
+                state.skill_draft = None;
+                state.draft_install = None;
+                effects.review_draft(
+                    client.clone(),
+                    session,
+                    state.generation,
+                    send.clone(),
+                    after,
+                    None,
+                );
+            }
+            _ => {}
+        }
+        return;
+    }
     if key.code == KeyCode::Esc {
         if state.skill_details.is_some() {
             state.skill_details = None;
@@ -164,7 +224,26 @@ pub fn handle_key(
 pub fn render(frame: &mut Frame, state: &mut State, input: Rect) -> Rect {
     let mut lines = Vec::new();
     let mut selected_row = 0;
-    if let Some(details) = &state.skill_details {
+    if let Some(draft) = &state.skill_draft {
+        lines.push(Line::styled(
+            clean(&draft.info.name),
+            Style::default().fg(Color::Cyan),
+        ));
+        lines.push(Line::from(
+            "Review all files before installing. This may update an existing user skill.",
+        ));
+        for (name, content) in &draft.files {
+            lines.push(Line::styled(
+                clean(name),
+                Style::default().fg(Color::Yellow),
+            ));
+            lines.extend(
+                clean(content)
+                    .lines()
+                    .map(|line| Line::from(line.to_owned())),
+            );
+        }
+    } else if let Some(details) = &state.skill_details {
         lines.push(Line::styled(
             clean(details.info.label()),
             Style::default().fg(Color::Cyan),
@@ -267,7 +346,7 @@ pub fn render(frame: &mut Frame, state: &mut State, input: Rect) -> Rect {
     if let Some(error) = &state.skills_error {
         lines.push(Line::styled(clean(error), Style::default().fg(Color::Red)));
     }
-    let details = state.skill_details.is_some();
+    let details = state.skill_details.is_some() || state.skill_draft.is_some();
     let (area, scroll) = panel::draw(
         frame,
         input,
@@ -277,10 +356,16 @@ pub fn render(frame: &mut Frame, state: &mut State, input: Rect) -> Rect {
             "Skills"
         },
         lines,
-        if details {
+        if state.skill_draft.is_some() {
+            match state.draft_install {
+                Some(true) => "Enter Confirm install · Esc Cancel",
+                Some(false) => "Enter Confirm discard · Esc Cancel",
+                None => "↑↓ Scroll · i Install · x Discard · d Next · Esc Back",
+            }
+        } else if details {
             "↑↓ Scroll · Space Enable/Disable · Esc Back"
         } else {
-            "Enter Review · Space Toggle · r Reload"
+            "Enter Review · Space Toggle · d Drafts · r Reload"
         },
         details,
         if details {

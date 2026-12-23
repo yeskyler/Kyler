@@ -226,6 +226,17 @@ pub(crate) fn apply(
                 }
             }
         }
+        Event::Draft(draft) => {
+            state.skills_busy = false;
+            if state.skills_open {
+                state.skills_scroll = 0;
+                state.draft_install = None;
+                state.skills_error = draft
+                    .is_none()
+                    .then(|| "No pending drafts in this session.".into());
+                state.skill_draft = draft;
+            }
+        }
         Event::SkillDetails(details) => {
             state.skills_busy = false;
             if state

@@ -216,7 +216,9 @@ impl RunManager {
             {
                 return Err(ApiError::bad("Subagents are disabled on this server."));
             }
-            Some(SessionCommand::Compact | SessionCommand::Memory) if session.events.is_empty() => {
+            Some(SessionCommand::Compact | SessionCommand::Memory | SessionCommand::Distill)
+                if session.events.is_empty() =>
+            {
                 return Err(ApiError::bad(
                     "This session has no conversation history yet.",
                 ));

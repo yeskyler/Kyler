@@ -7,7 +7,7 @@ use crate::{
 };
 
 pub(crate) fn starts_turn(name: &str) -> bool {
-    matches!(name, "/resume" | "/compact" | "/memory")
+    matches!(name, "/resume" | "/compact" | "/memory" | "/distill")
 }
 
 pub(crate) fn dispatch_command(

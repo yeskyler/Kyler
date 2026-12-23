@@ -1110,3 +1110,51 @@ async fn slash_categories_include_active_user_skills_without_confusing_reserved_
     );
     assert!(state.pending.is_none());
 }
+
+#[tokio::test]
+async fn distillation_draft_review_requires_confirmation() {
+    use kyler_protocol::api::skills::{SkillDraft, SkillDraftDetails};
+    assert!(crate::commands::starts_turn("/distill"));
+    let client = AgentHandle::new(Default::default(), None);
+    let mut state = ready();
+    state.open_panel(crate::state::Panel::Skills);
+    state.skill_draft = Some(SkillDraftDetails {
+        info: SkillDraft {
+            name: "sample".into(),
+            description: "Example".into(),
+            fingerprint: "a".repeat(64),
+            resources: vec![],
+        },
+        files: [("SKILL.md".into(), "Inspect steps".into())].into(),
+    });
+    let mut effects = Effects::default();
+    let (send, _receive) = tokio::sync::mpsc::channel(16);
+    let mut view = View::default();
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    assert!(render(&mut terminal, &mut view, &mut state).contains("Inspect steps"));
+    for key in [
+        KeyCode::Char('i'),
+        KeyCode::Esc,
+        KeyCode::Char('x'),
+        KeyCode::Esc,
+    ] {
+        app::handle_input(
+            Input::Key(KeyEvent::new(key, KeyModifiers::NONE)),
+            &mut state,
+            &mut effects,
+            &client,
+            &send,
+            &view,
+        );
+        assert!(state.skill_draft.is_some());
+        assert!(!state.skills_busy);
+        assert_eq!(
+            state.draft_install,
+            match key {
+                KeyCode::Char('i') => Some(true),
+                KeyCode::Char('x') => Some(false),
+                _ => None,
+            }
+        );
+    }
+}

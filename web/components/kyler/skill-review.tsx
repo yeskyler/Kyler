@@ -100,12 +100,7 @@ export function SkillReview({ proposal, callId }: { proposal: SkillDraft; callId
   }
   function requestChanges() {
     if (!details || !pending || !changes.trim() || busy || running) return;
-    const source = JSON.parse(details.draft.files["references/learning-source.json"]);
-    const sources = source.sources.map((item: { key: string; revision: number }) => ({
-      key: item.key,
-      revision: item.revision,
-    }));
-    const prompt = `Revise the proposed skill ${proposal.name} using memory draft_skill. Expected draft fingerprint: ${proposal.fingerprint}. Source memory revisions: ${JSON.stringify(sources)}. Keep it uninstalled and show the revised proposal for review. Requested changes:\n${changes.trim()}`;
+    const prompt = `Use $skill-distiller to revise the proposed skill ${proposal.name}. Inspect this draft with distill_skill and expected_fingerprint ${proposal.fingerprint}. Keep it uninstalled and show the revised proposal for review. Requested changes:\n${changes.trim()}`;
     const previous = aui.composer().getState().text;
     aui.composer().setText([previous, prompt].filter(Boolean).join("\n\n"));
     setEditing(false);

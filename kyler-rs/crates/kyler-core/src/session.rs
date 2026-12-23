@@ -51,6 +51,26 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn workspace_scope(&self) -> String {
+        use sha2::{Digest, Sha256};
+        format!(
+            "{:x}",
+            Sha256::digest(
+                self.environment
+                    .as_ref()
+                    .map(|environment| environment
+                        .managed
+                        .as_ref()
+                        .map(|managed| &managed.root)
+                        .or(environment.project_root())
+                        .unwrap_or(&environment.cwd)
+                        .to_string_lossy()
+                        .into_owned())
+                    .unwrap_or_else(|| self.session_id.clone())
+            )
+        )
+    }
+
     pub fn new() -> Self {
         let now = chrono::Utc::now().timestamp_millis();
         Self {

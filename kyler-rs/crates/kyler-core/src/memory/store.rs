@@ -9,7 +9,6 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use sha2::{Digest, Sha256};
 
 pub use kyler_protocol::api::memory::{MemoryEntry, MemoryKind, MemoryMetadata, MemoryStatus};
 #[derive(Clone)]
@@ -29,23 +28,7 @@ impl MemoryStore {
         })
     }
     pub fn scope(session: &Session) -> String {
-        format!(
-            "{:x}",
-            Sha256::digest(
-                session
-                    .environment
-                    .as_ref()
-                    .map(|environment| environment
-                        .managed
-                        .as_ref()
-                        .map(|managed| &managed.root)
-                        .or(environment.project_root())
-                        .unwrap_or(&environment.cwd)
-                        .to_string_lossy()
-                        .into_owned())
-                    .unwrap_or_else(|| session.session_id.clone())
-            )
-        )
+        session.workspace_scope()
     }
     pub(super) fn transaction<T>(
         &self,

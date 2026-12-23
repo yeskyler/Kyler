@@ -82,7 +82,12 @@ export function skillProposal(part: {
   result?: unknown;
   providerMetadata?: { kyler?: { historyOutput?: unknown } };
 }): SkillDraft | undefined {
-  if (part.type !== "tool-call" || part.toolName !== "memory" || part.isError) return;
+  if (
+    part.type !== "tool-call" ||
+    (part.toolName !== "memory" && part.toolName !== "distill_skill") ||
+    part.isError
+  )
+    return;
   const raw = part.providerMetadata?.kyler?.historyOutput ?? part.result;
   try {
     const value = typeof raw === "string" ? JSON.parse(raw) : raw;

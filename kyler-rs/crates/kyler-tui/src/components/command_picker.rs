@@ -32,6 +32,10 @@ pub const COMMANDS: &[Command] = &[
         description: "Compact conversation history",
     },
     Command {
+        name: "/distill",
+        description: "Draft a skill from session history",
+    },
+    Command {
         name: "/memory",
         description: "Review conversation for memory",
     },

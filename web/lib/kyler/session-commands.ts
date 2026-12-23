@@ -3,12 +3,14 @@ import type { Skill } from "./types.ts";
 
 export const sessionCommands = [
   { name: "compact", description: "Compact conversation context" },
+  { name: "distill", description: "Draft a skill from this conversation" },
   { name: "memory", description: "Extract memories from this conversation" },
 ] as const;
 export type CommandName = (typeof sessionCommands)[number]["name"];
 export type SessionCommand =
   | { type: "compact" }
   | { type: "memory" }
+  | { type: "distill" }
   | { type: "review"; target: { type: "uncommitted" } };
 export const commandGroups = ["System skills", "User skills", "Conversation"] as const;
 export type SlashCommand =
@@ -23,6 +25,7 @@ export type SlashCommand =
 const reserved = new Set([
   "compact",
   "memory",
+  "distill",
   "review",
   "resume",
   "model",

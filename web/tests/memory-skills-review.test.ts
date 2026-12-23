@@ -62,6 +62,7 @@ test("skill review cards only accept completed memory results and survive histor
   const result = JSON.stringify({ draft });
   const live = { type: "tool-call", toolName: "memory", result };
   assert.deepEqual(skillProposal(live), draft);
+  assert.deepEqual(skillProposal({ ...live, toolName: "distill_skill" }), draft);
   assert.deepEqual(
     skillProposal({
       ...live,

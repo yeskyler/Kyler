@@ -28,7 +28,7 @@ test("slash commands require a typed slash in an empty draft", () => {
   assert.equal(opensCommandMenu("See ", "See /", "insertText"), false);
   assert.deepEqual(
     matchingCommands("/", [review]).map(({ name }) => name),
-    ["review", "compact", "memory"],
+    ["review", "compact", "distill", "memory"],
   );
   assert.deepEqual(
     matchingCommands("/RE", [review]).map(({ name }) => name),
@@ -49,6 +49,7 @@ test("review selects the same skill reference as the plugin menu without submitt
   assert.equal(reviewSkillDraft("$review-agent /review"), "$review-agent ");
   assert.equal(reviewSkillDraft("Existing draft"), "Existing draft");
   assert.deepEqual(commandRequest("compact"), { type: "compact" });
+  assert.deepEqual(commandRequest("distill"), { type: "distill" });
   assert.deepEqual(commandRequest("memory"), { type: "memory" });
 });
 

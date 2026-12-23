@@ -141,6 +141,15 @@ impl SkillManager {
             draft.info.fingerprint == fingerprint,
             "Skill draft changed; review the current fingerprint"
         );
+        if let Some(raw) = draft.files.get("references/learning-source.json") {
+            let provenance: serde_json::Value = serde_json::from_str(raw)?;
+            if provenance["origin"] == "rollout" {
+                ensure!(
+                    provenance["installed_fingerprint"].as_str() == expected_installed.as_deref(),
+                    "Installed skill changed since distillation. Generate a new draft."
+                );
+            }
+        }
         let info = self
             .save(
                 None,

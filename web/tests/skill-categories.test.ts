@@ -45,7 +45,7 @@ test("slash entries are grouped, searchable, and omit unavailable skills", () =>
   const entries = matchingCommands("/", items);
   assert.deepEqual(
     entries.map((entry) => entry.group),
-    ["System skills", "User skills", "User skills", "Conversation", "Conversation"],
+    ["System skills", "User skills", "User skills", "Conversation", "Conversation", "Conversation"],
   );
   assert.deepEqual(
     entries.filter((entry) => entry.kind === "skill").map((entry) => entry.name),

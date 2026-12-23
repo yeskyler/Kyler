@@ -39,14 +39,14 @@ struct Evidence {
 enum Kind {
     Fact,
     Preference,
-    Procedure,
+    Lesson,
 }
 impl From<Kind> for MemoryKind {
     fn from(kind: Kind) -> Self {
         match kind {
             Kind::Fact => Self::Fact,
             Kind::Preference => Self::Preference,
-            Kind::Procedure => Self::Procedure,
+            Kind::Lesson => Self::Lesson,
         }
     }
 }
@@ -66,37 +66,6 @@ struct Report {
     candidates: Vec<Candidate>,
 }
 
-// Drop secret-shaped messages instead of passing their raw text to the model.
-fn eligible(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    ![
-        "authorization:",
-        "bearer ",
-        "api_key",
-        "api key",
-        "api-key",
-        "apikey",
-        "password",
-        "secret",
-        "access_token",
-        "token:",
-        "token=",
-        "private key",
-        "sk-",
-        "ghp_",
-        "github_pat_",
-        "akia",
-        "密码",
-        "密钥",
-        "令牌",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
-        && !text
-            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
-            .any(|word| word.len() >= 32 && word.bytes().any(|byte| byte.is_ascii_digit()))
-}
-
 fn history(mut reader: RolloutReader, parent_execution: &str) -> Result<Vec<Evidence>> {
     let mut selected = VecDeque::<(usize, Evidence)>::new();
     let mut bytes = 0;
@@ -112,7 +81,7 @@ fn history(mut reader: RolloutReader, parent_execution: &str) -> Result<Vec<Evid
             .into_iter()
             .filter_map(|item| match item {
                 ContentItem::Message { role, content }
-                    if !content.trim().is_empty() && eligible(&content) =>
+                    if !content.trim().is_empty() && crate::rollout::safe_excerpt(&content) =>
                 {
                     let end = content.floor_char_boundary(MAX_MESSAGE_BYTES.min(content.len()));
                     Some((role, content[..end].to_owned()))
@@ -154,8 +123,8 @@ fn validate(report: &Report, history: &[Evidence]) -> Result<()> {
             !candidate.content.trim().is_empty()
                 && candidate.content.len() <= 900
                 && candidate.conditions.len() <= 400
-                && eligible(&candidate.content)
-                && eligible(&candidate.conditions),
+                && crate::rollout::safe_excerpt(&candidate.content)
+                && crate::rollout::safe_excerpt(&candidate.conditions),
             "Memory candidate is too large or contains sensitive content"
         );
         ensure!(
@@ -306,7 +275,7 @@ impl SubagentExecutor for MemoryExecutor {
         let focus: serde_json::Value = serde_json::from_str(input)?;
         let focus = focus["task"]
             .as_str()
-            .filter(|text| text.len() <= 1000 && eligible(text));
+            .filter(|text| text.len() <= 1000 && crate::rollout::safe_excerpt(text));
         let request = json!({"focus":focus,"history":evidence}).to_string();
         let result = self.child.run_in_session(session, &request).await?;
         ensure!(

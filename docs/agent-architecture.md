@@ -83,7 +83,7 @@ agent code or system prompts.
 ```mermaid
 flowchart LR
     Work[Task execution and user feedback] --> Explicit[Explicitly requested fact or preference]
-    Work --> Inferred[Inferred lesson or procedure]
+    Work --> Inferred[Inferred lesson]
     Explicit --> Active[Active scoped memory]
     Inferred --> Candidate[Candidate memory with provenance and evidence]
     Candidate --> Review[Human review: Memory page or local CLI]
@@ -94,9 +94,8 @@ flowchart LR
     Filter --> Context[Future model context]
     Context --> Work
 
-    Candidate --> Sources[Explicit draft request with exact source revisions]
-    Active --> Sources
-    Sources --> Draft[Hidden skill draft and provenance hashes]
+    Work --> Sources[Skill distiller reads committed Rollout events]
+    Sources --> Draft[Hidden skill draft and source sequences]
     Draft --> Files[Human inspection of every package file]
     Files --> Publish[Publish exact draft fingerprint]
     Publish --> Installed[Installed user skill]
@@ -110,7 +109,7 @@ flowchart LR
   their existing revision rules; inferred candidates require a review operation
   to become active. Expired, rejected, invalid and sensitive entries are excluded
   from context retrieval.
-- A draft can use eligible candidate or active sources with exact revisions. Its
+- A draft cites committed events in the current session. Its
   provenance is a snapshot, not a live synchronization link. Drafts remain hidden
   from skill discovery until explicitly published.
 - Publication checks the draft fingerprint and, for replacements, the installed
@@ -180,7 +179,7 @@ partial arguments never execute; streaming early execution is not implemented.
 | Interaction | Plan updates, human questions, tool approvals and structured progress events | `kyler-core`, client adapters |
 | MCP | Stdio/HTTP transports, connection lifecycle, paginated discovery, catalog refresh, BM25 search and task-local activation | `kyler-mcp`, core policy adapters |
 | Skills | Built-in/user/project discovery, precedence, exact-version review, directory budgets, instruction/resource loading, package install/save and hidden drafts | `kyler-skills`, core policy adapters |
-| Memory | Scoped facts/preferences/lessons/procedures, lifecycle and expiry, provenance, revision checks and bounded retrieval | `kyler-core`, shared protocol contracts |
+| Memory | Scoped facts/preferences/lessons, lifecycle and expiry, provenance, revision checks and bounded retrieval | `kyler-core`, shared protocol contracts |
 | Experience reuse | Candidate review, source-bound skill drafting, file inspection and fingerprint-checked publication | Memory/Skills APIs and Web views; local CLI |
 | Workspace safety | Authorized project roots, optional private directories, filesystem/network/process policy and separate tool approval | Core workspace/sandbox policy and host adapters |
 | Persistence | Append-only Rollout, checkpoints, run manifests, SQLite indexes, preferences, scoped memory files and skill review records | Core session store, `kyler-store`, `kyler-skills` |

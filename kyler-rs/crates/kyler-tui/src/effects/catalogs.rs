@@ -46,6 +46,28 @@ impl Effects {
             let _ = send.send((generation, event)).await;
         });
     }
+    pub fn review_draft(
+        &mut self,
+        client: AgentHandle,
+        session: String,
+        generation: u64,
+        send: Sender,
+        after: Option<String>,
+        decision: Option<(String, String, bool)>,
+    ) {
+        self.spawn(async move {
+            let deciding = decision.is_some();
+            let event = match client.review_draft(&session, after, decision).await {
+                Ok(_) if deciding => match client.skills(&session, true).await {
+                    Ok(skills) => Event::Skills(skills),
+                    Err(e) => Event::SkillsError(e.to_string()),
+                },
+                Ok(draft) => Event::Draft(draft),
+                Err(e) => Event::SkillsError(e.to_string()),
+            };
+            let _ = send.send((generation, event)).await;
+        });
+    }
     pub fn skill_details(
         &mut self,
         client: AgentHandle,
